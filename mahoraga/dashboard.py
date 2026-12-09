@@ -98,6 +98,44 @@ class Mahoraga:
         self.paths = paths
         from shutil import which
         self.base = [which("mahoraga")] if which("mahoraga") else [sys.executable, MAHORAGA_PY]
+        # The CLI-derived fields (bans, quarantine, intel, platform, ...) each spawn a heavy
+        # subprocess, so we never run them on the request path. A single background thread
+        # refreshes them into this cache; every /api/state reads the cache (instant) and only
+        # does the cheap file reads (status.json, events, decisions) itself.
+        self._cli_cache = {}
+        self._cli_at = 0.0
+        self._cli_lock = threading.Lock()
+        self._refresher = threading.Thread(target=self._refresh_loop, name="cli-cache", daemon=True)
+        self._refresher.start()
+        # Background jobs (a folder scan can run for minutes): started detached, polled by id,
+        # so the request returns at once instead of timing out. (DEF-026)
+        self._jobs = {}
+        self._jobs_lock = threading.Lock()
+
+    def start_job(self, argv, label):
+        import secrets as _secrets
+        job_id = _secrets.token_hex(8)
+        with self._jobs_lock:
+            self._jobs[job_id] = {"status": "running", "label": label, "started": time.time(),
+                                  "ok": None, "code": None, "out": ""}
+        def worker():
+            res = self.run(argv, timeout=3600)   # jobs get a long ceiling; the UI doesn't wait on it
+            with self._jobs_lock:
+                job = self._jobs.get(job_id, {})
+                job.update(status="done", ok=res.get("ok"), code=res.get("code"),
+                           out=res.get("out", ""), finished=time.time())
+                # Forget finished jobs after a while so the registry can't grow without bound.
+                now = time.time()
+                for jid in [j for j, v in self._jobs.items()
+                            if v.get("status") == "done" and now - v.get("finished", now) > 600]:
+                    self._jobs.pop(jid, None)
+        threading.Thread(target=worker, name=f"job-{label}", daemon=True).start()
+        return job_id
+
+    def job_status(self, job_id):
+        with self._jobs_lock:
+            job = self._jobs.get(job_id)
+            return dict(job) if job else None
 
     def run(self, args, timeout=120):
         cmd = list(self.base)
@@ -118,6 +156,32 @@ class Mahoraga:
     def text(self, args, timeout=60):
         return self.run(args, timeout).get("out", "").strip()
 
+    # CLI-derived fields and the single CLI call that produces each. Refreshed off the
+    # request path by _refresh_loop; keep timeouts short so one stuck call can't wedge it.
+    _CLI_FIELDS = {
+        "bans": ["bans", "list"],
+        "quarantine": ["quarantine", "list"],
+        "learned": ["learned"],
+        "isolation": ["isolate", "status"],
+        "intel": ["intel", "status"],
+        "spy_devices": ["spy", "devices"],
+        "platform": ["platform"],
+    }
+
+    def _refresh_cli_once(self):
+        fresh = {field: self.text(cmd, timeout=20) for field, cmd in self._CLI_FIELDS.items()}
+        with self._cli_lock:
+            self._cli_cache = fresh
+            self._cli_at = time.time()
+
+    def _refresh_loop(self):
+        while True:
+            try:
+                self._refresh_cli_once()
+            except Exception:  # noqa: BLE001  - never let the refresher die
+                pass
+            time.sleep(8)
+
     def state(self):
         p = self.paths
         status_file = os.path.join(p["run_dir"], "status.json")
@@ -126,7 +190,10 @@ class Mahoraga:
             status_age = round(time.time() - os.path.getmtime(status_file), 1)
         except OSError:
             status_age = None
-        return {
+        with self._cli_lock:
+            cli = dict(self._cli_cache)
+            cli_at = self._cli_at
+        out = {
             "running": bool(status),
             "served_at": time.strftime("%H:%M:%S"),
             "status_age": status_age,
@@ -134,14 +201,14 @@ class Mahoraga:
             "config_mode": p["mode"],
             "events": tail_jsonl(os.path.join(p["log_dir"], "events.jsonl"), 200),
             "decisions": tail_jsonl(os.path.join(p["log_dir"], "decisions.jsonl"), 60),
-            "bans": self.text(["bans", "list"]),
-            "quarantine": self.text(["quarantine", "list"]),
-            "learned": self.text(["learned"]),
-            "isolation": self.text(["isolate", "status"]),
-            "intel": self.text(["intel", "status"]),
-            "spy_devices": self.text(["spy", "devices"]),
-            "platform": self.text(["platform"]),
+            # true until the first background refresh completes, so the UI can say "Connecting…"
+            # for the detail panels instead of showing them blank.
+            "details_pending": cli_at == 0,
+            "details_age": round(time.time() - cli_at, 1) if cli_at else None,
         }
+        for field in self._CLI_FIELDS:
+            out[field] = cli.get(field, "")
+        return out
 
 
 # Every control action maps to a fixed CLI argument list. Inputs are validated before use,
@@ -426,6 +493,10 @@ PAGE = r"""<!doctype html><html lang="en"><head><meta charset="utf-8">
       </div>
     </div>
     <small class="note">Bans block the address inbound and outbound. LAN / trusted IPs are never banned.</small>
+    <h2 class="sub">Active bans</h2>
+    <pre id="bans"></pre>
+    <h2 class="sub">Isolation</h2>
+    <pre id="iso"></pre>
   </section>
 
   <section class="card">
@@ -473,13 +544,6 @@ PAGE = r"""<!doctype html><html lang="en"><head><meta charset="utf-8">
   </section>
 
   <section class="card">
-    <h2>Firewall bans</h2>
-    <pre id="bans"></pre>
-    <h2 class="sub">Isolation</h2>
-    <pre id="iso"></pre>
-  </section>
-
-  <section class="card">
     <h2>Threat intel</h2>
     <small class="note">Downloaded blocklist feeds — separate from what the AI learns.</small>
     <div class="field">
@@ -493,7 +557,7 @@ PAGE = r"""<!doctype html><html lang="en"><head><meta charset="utf-8">
     <div id="intel"></div>
   </section>
 
-  <section class="card danger-zone">
+  <section class="card danger-zone span2">
     <h2>Spy devices &amp; hardware <span class="tag-danger">some destructive</span></h2>
     <div class="row">
       <button data-act="spy_scan">Sweep now</button>
@@ -695,7 +759,8 @@ section[id]{scroll-margin-top:78px}
 /* service key/value */
 .grid{display:grid;grid-template-columns:1fr 1fr;gap:4px 18px}
 .kv{display:flex;justify-content:space-between;gap:8px;padding:6px 0;border-bottom:1px solid var(--line)}
-.kv b{font-weight:600;font-variant-numeric:tabular-nums}
+.kv .mut{white-space:nowrap}                 /* keep labels like "auto-response" on one line */
+.kv b{font-weight:600;font-variant-numeric:tabular-nums;text-align:right;min-width:0}
 .mut{color:var(--mut)}
 
 /* fields / inputs */
@@ -796,9 +861,12 @@ details{margin-top:8px}details summary{cursor:pointer;color:var(--mut);font-size
 /* event filter bar */
 .feedbar{display:flex;gap:7px;align-items:center;flex-wrap:wrap;margin-bottom:10px}
 .feedbar input{flex:1 1 150px;padding:6px 10px;font-size:12.5px}
-.fchip{font-size:11px;font-weight:600;color:var(--ink2);background:rgba(0,0,0,.25);border:1px solid var(--line2);
-  border-radius:999px;padding:4px 10px;cursor:pointer;user-select:none}
-.fchip.on{color:#fff;background:rgba(139,92,246,.28);border-color:var(--violet2)}
+/* Off = clearly muted & struck through (excluded); on = solid violet with a check. */
+.fchip{font-size:11px;font-weight:600;border-radius:999px;padding:4px 11px;cursor:pointer;user-select:none;
+  color:var(--mut);background:transparent;border:1px dashed var(--line2);opacity:.6;text-decoration:line-through}
+.fchip::before{content:"";margin-right:5px}
+.fchip.on{color:#fff;background:rgba(139,92,246,.30);border:1px solid var(--violet2);opacity:1;text-decoration:none}
+.fchip.on::before{content:"✓ ";margin-right:0}
 
 /* settings page */
 .set-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:13px 16px}
@@ -867,7 +935,8 @@ const DVERB = {stopped:'Stopped a program', 'left running':'Allowed a program to
 const LABELS = {ml_library_installed:'AI library installed', ai_model_enabled:'AI model enabled',
   admin:'Running as administrator', psutil:'Process monitoring', config:'Config file',
   state_dir:'Data folder', log_dir:'Logs folder', run_dir:'Runtime folder', watch:'Watched folders',
-  platform:'Operating system', malware_hashes:'Known-bad fingerprints', bad_ips:'Known-bad addresses'};
+  platform:'Operating system', malware_hashes:'Known-bad fingerprints', bad_ips:'Known-bad addresses',
+  et_compromised:'ET Compromised (Emerging Threats)', feodo:'Feodo botnet C2', sslbl:'SSL blocklist'};
 
 function toast(msg, ok, sticky){const t=$('toast');t.textContent=msg;t.className='show '+(ok?'ok':(sticky?'':'bad'));
   clearTimeout(t._h);if(!sticky)t._h=setTimeout(()=>t.className='',6000);}
@@ -887,11 +956,25 @@ async function act(action, args, confirmMsg, btn){
   try{
     const r = await fetch('api/action',{method:'POST',credentials:'same-origin',
       headers:{'Content-Type':'application/json'}, body:JSON.stringify({action,args})});
-    const j = await r.json();
+    let j = await r.json();
+    if(j.job){ j = await waitForJob(j.job, busy); }   // background job: poll until it finishes
     toast((j.ok?'Done — ':'Failed — ')+action+'\n'+(j.out||''), j.ok);
     load();
   }catch(e){toast('Something went wrong: '+e,false);}
   finally{ if(btn){ btn.textContent=orig; btn.disabled=false; btn.classList.remove('busy'); } }
+}
+// Poll a background job until it finishes; keeps the sticky toast up meanwhile.
+async function waitForJob(id, busy){
+  for(;;){
+    await new Promise(r=>setTimeout(r, 1500));
+    let jr;
+    try{ jr = await fetch('api/job?id='+encodeURIComponent(id),{credentials:'same-origin'}); }
+    catch(e){ continue; }
+    if(jr.status===404) return {ok:false, out:'the job disappeared'};
+    const j = await jr.json();
+    if(j.status==='done') return j;
+    toast(busy+'  Still working — this runs in the background, you can keep using the page.', true, true);
+  }
 }
 // Delegated click handler: buttons declare data-act / data-args / data-confirm (no inline JS).
 document.addEventListener('click', ev=>{
@@ -951,6 +1034,8 @@ function kv(k,val){return `<div class="kv"><span class="mut">${esc(k)}</span><b>
 function kvTime(k,ts){ if(!ts) return kv(k,'—');
   return `<div class="kv"><span class="mut">${esc(k)}</span><b title="${esc(ts)}">${esc(timeAgo(ts))}</b></div>`; }
 function pretty(k){return LABELS[k] || k.replace(/_/g,' ').replace(/\b\w/g,c=>c.toUpperCase());}
+// Plain lowercase label (e.g. "processes seen"), to match the Service card's other keys.
+function plainKey(k){return (k||'').replace(/[-_]/g,' ');}
 function renderObj(elId, text, caption){
   const el=$(elId); let obj=null;
   try{obj=JSON.parse(text);}catch(e){}
@@ -1010,12 +1095,16 @@ function renderFeed(){
                           : '<span class="mut">No events yet — nothing suspicious has happened.</span>');
 }
 
+let FIRST_LOAD = true;
 async function load(){
+  const ctrl = new AbortController();
+  const timer = setTimeout(()=>ctrl.abort(), 8000);   // don't let one slow poll hang the page
   try{
-    const r = await fetch('api/state',{credentials:'same-origin'});
+    const r = await fetch('api/state',{credentials:'same-origin', signal:ctrl.signal});
     if(r.status===401){ banner('Session expired — reopen the link Mahoraga printed to sign in again.'); toast('session expired - reopen the URL the dashboard printed',false); $('dot').className='dot off'; return; }
     if(!r.ok){ banner('Cannot reach the dashboard service.'); $('dot').className='dot off'; return; }
     const s = await r.json();
+    FIRST_LOAD = false;
     const st = s.status||{};
     $('dot').className='dot '+(s.running?'on':'off');
     if(!s.running) banner('Mahoraga service is not running — start it to see live protection.');
@@ -1043,13 +1132,13 @@ async function load(){
     svc += kv('decoys', st.decoys??'—');
     if(st.ai) svc += kv('AI model', st.ai.trained?'on (trained)':(st.ai.enabled?('on (learning '+st.ai.learning_progress+'%)'):'off'));
     svc += kv('auto-response', (st.mode||s.config_mode)==='auto'?'on (acts automatically)':'off (alert only)');
-    const stats = st.stats||{}; for(const [k,val] of Object.entries(stats)) svc += kv(pretty(k), val);
+    const stats = st.stats||{}; for(const [k,val] of Object.entries(stats)) svc += kv(plainKey(k), val);
     // Module health: one green line that expands; only failures take space.
     const comps = Object.entries(comp), down = comps.filter(([,v])=>!v);
     if(comps.length){
       const label = down.length ? ('⚠ '+down.length+' of '+comps.length+' modules down') : ('✅ '+comps.length+'/'+comps.length+' modules healthy');
       svc += '<details class="health"'+(down.length?' open':'')+'><summary>'+esc(label)+'</summary>'
-        + comps.map(([k,v])=>`<div class="kv"><span class="mut">${esc(pretty(k))}</span><b class="${v?'':'down'}">${v?'ok':'down'}</b></div>`).join('')
+        + comps.map(([k,v])=>`<div class="kv"><span class="mut">${esc(plainKey(k))}</span><b class="${v?'':'down'}">${v?'ok':'down'}</b></div>`).join('')
         + '</details>';
     }
     // Alert counters as coloured chips, most-severe first (the engine already orders them).
@@ -1062,8 +1151,9 @@ async function load(){
     $('svc').innerHTML = svc;
     ALL_EVENTS = s.events||[];
     renderFeed();
-    $('quar').textContent = s.quarantine||'(empty)';
-    $('bans').textContent = s.bans||'(none)';
+    const pend = s.details_pending;
+    $('quar').textContent = pend ? 'Connecting…' : (s.quarantine||'(empty)');
+    $('bans').textContent = pend ? 'Connecting…' : (s.bans||'(none)');
     $('iso').textContent = s.isolation||'';
     $('dec').innerHTML = (s.decisions||[]).map(d=>{
       const verb = DVERB[(d.decision||'').toLowerCase()] ||
@@ -1076,12 +1166,23 @@ async function load(){
       const did = (d.actions&&d.actions.length)?`<div class="dl">What it did: <b>${esc(humanize(d.actions.join('; ')))}</b></div>`:'';
       return `<div class="dblock">${when}<div class="dh">${esc(verb)}${tgt?': '+esc(tgt):''}</div>${why}${did}</div>`;
     }).join('')||'<span class="mut">Nothing yet — Mahoraga hasn\'t had to step in.</span>';
-    $('learned').innerHTML = `<div class="plain">${esc(humanize(s.learned)||'Nothing learned yet.')}</div>`;
-    renderObj('intel', s.intel, 'Lists of known-bad addresses and files downloaded from public security feeds.');
-    $('spy').textContent = s.spy_devices||'No devices seen yet — press "Sweep now" to look.';
-    renderObj('platform', s.platform, 'What Mahoraga detected about this computer and where it keeps its files.');
+    $('learned').innerHTML = `<div class="plain">${esc(pend?'Connecting…':(humanize(s.learned)||'Nothing learned yet.'))}</div>`;
+    if(pend) $('intel').textContent='Connecting…'; else renderObj('intel', s.intel, 'Lists of known-bad addresses and files downloaded from public security feeds.');
+    $('spy').textContent = pend ? 'Connecting…' : (s.spy_devices||'No devices seen yet — press "Sweep now" to look.');
+    if(pend) $('platform').textContent='Connecting…'; else renderObj('platform', s.platform, 'What Mahoraga detected about this computer and where it keeps its files.');
     loadAudit();
-  }catch(e){ $('dot').className='dot off'; }
+  }catch(e){
+    $('dot').className='dot off';
+    banner(e && e.name==='AbortError'
+      ? 'Backend not responding — the service is busy or stuck. Retrying…'
+      : 'Cannot reach the dashboard service. Retrying…');
+  }
+  finally{ clearTimeout(timer); }
+}
+// Single-flight polling: schedule the next poll only after the current one settles,
+// so slow responses never pile up. ~3s between polls once things are healthy.
+async function pollLoop(){
+  while(true){ await load(); await new Promise(r=>setTimeout(r, 3000)); }
 }
 
 async function loadAudit(){
@@ -1128,7 +1229,8 @@ $('set-save').addEventListener('click', saveSettings);
 $('set-reload').addEventListener('click', ()=>{ loadSettings(); $('restart-badge').hidden=true; $('set-msg').textContent=''; });
 loadSettings();
 if(location.hash==='#settings') showSettings(true);
-load(); setInterval(load, 3000);
+banner('Connecting to Mahoraga…');
+pollLoop();
 """
 
 
@@ -1249,6 +1351,14 @@ class Handler(BaseHTTPRequestHandler):
             # Renew the session on every poll so an open dashboard never times out.
             return self._send(200, json.dumps(self.mahoraga.state()),
                               cookie=self._session_cookie())
+        if u.path == "/api/job":
+            if not self._authed():
+                return self._send(401, json.dumps({"error": "not authorised"}))
+            jid = urllib.parse.parse_qs(u.query).get("id", [""])[0]
+            job = self.mahoraga.job_status(jid)
+            if not job:
+                return self._send(404, json.dumps({"ok": False, "out": "no such job (it may have finished)"}))
+            return self._send(200, json.dumps(job))
         if u.path == "/api/settings":
             if not self._authed():
                 return self._send(401, json.dumps({"error": "not authorised"}))
@@ -1309,8 +1419,17 @@ class Handler(BaseHTTPRequestHandler):
             audit_write(self.mahoraga.paths, self._who(), str(body.get("action")),
                         body.get("args"), {"ok": False, "code": None, "out": str(exc)})
             return
+        # Long-running actions run detached as a background job: respond immediately with a
+        # job id the page polls, so a big folder scan can't time out the request. (DEF-026)
+        action = str(body.get("action"))
+        if action in ("scan", "spy_scan", "audit"):
+            job_id = self.mahoraga.start_job(argv, action)
+            result = {"ok": True, "code": 0, "job": job_id,
+                      "out": "Started in the background — results will appear here when it finishes."}
+            audit_write(self.mahoraga.paths, self._who(), action, body.get("args"), result)
+            return self._send(200, json.dumps(result))
         result = self.mahoraga.run(argv)
-        audit_write(self.mahoraga.paths, self._who(), str(body.get("action")), body.get("args"), result)
+        audit_write(self.mahoraga.paths, self._who(), action, body.get("args"), result)
         self._send(200, json.dumps(result))
 
 

@@ -2438,7 +2438,9 @@ DEBUGGERS = {"gdb", "gdbserver", "strace", "ltrace", "lldb", "lldb-server", "per
              "uftrace", "code", "codium", "proot", "crashpad_handler", "chrome_crashpad_handler", "minidump-2-core",
              "apport", "systemd-coredump", "drkonqi"}
 SAFE_PRELOADS = ("gameoverlayrenderer", "libmangohud", "libvkbasalt", "libstrangle", "libgamemode", "libjemalloc",
-                 "libtcmalloc", "libgtk3-nocsd", "libfakeroot", "libeatmydata", "steam-runtime")
+                 "libtcmalloc", "libgtk3-nocsd", "libfakeroot", "libeatmydata", "steam-runtime",
+                 # Flatpak/Electron sandbox shim used by Discord, Slack, VS Code, Chromium flatpaks - normal.
+                 "zypak", "libzypak", "flatpak")
 
 
 def is_setuid(path: str) -> bool:
