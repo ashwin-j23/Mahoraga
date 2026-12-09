@@ -97,7 +97,10 @@ mod tests {
         for i in 0..5 {
             last = d.observe(&conn("203.0.113.9", 443, i * 1000));
         }
-        assert!(last.is_some(), "regular interval traffic should look like C2");
+        assert!(
+            last.is_some(),
+            "regular interval traffic should look like C2"
+        );
     }
 
     #[test]

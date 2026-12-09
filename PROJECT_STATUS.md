@@ -80,8 +80,8 @@ Legend: ✅ done & tested · 🟡 prototyped in Python (needs Rust reimplementat
 
 | Phase | Target | Status | Notes |
 |---|---|---|---|
-| 1 | Architecture & engineering foundation | 🟡 | Doc set done. Rust workspace + CI **authored**; local build unverified (no rustup here). |
-| 2 | Core engine (Rust workspace, event bus) | 🟡 | `crates/mahoraga-core` authored with detectors + tests; **not yet compiled on this host** (toolchain absent). |
+| 1 | Architecture & engineering foundation | 🟡 | Doc set done. Rust workspace **builds & tests green** (24 tests, rustfmt + clippy clean, rustc 1.100.1). CI authored; not yet run on a GitHub runner. |
+| 2 | Core engine (Rust workspace, event bus) | 🟡 | `crates/mahoraga-core` compiles; **24 unit/integration tests pass**. Detectors still to be expanded and wired to native agents. |
 | 3 | Malware scanning (hashing, YARA, ClamAV) | 🟡 | Hash + external-engine hook prototyped; YARA/ClamAV crates ⬜. |
 | 4 | Real-time protection (fs/download/USB/process) | 🟡 | Userspace file watch prototyped; USB + download + fanotify/eBPF ⬜. |
 | 5 | Behavioural detection | 🟡 | Heuristics prototyped in Python. |
@@ -104,7 +104,7 @@ Legend: ✅ done & tested · 🟡 prototyped in Python (needs Rust reimplementat
 - [x] Security requirements established → [`docs/security/security-requirements.md`](docs/security/security-requirements.md)
 - [x] Secure-development standard written → [`docs/security/secure-development.md`](docs/security/secure-development.md)
 - [x] Architecture decisions recorded → [`docs/decisions/architecture-decisions.md`](docs/decisions/architecture-decisions.md)
-- [~] Rust workspace **authored** (`crates/mahoraga-core`, std-only) — **build not yet verified on this host** (rustup not installed); run `cargo test -p mahoraga-core`
+- [x] Rust workspace **builds & tests green** — `crates/mahoraga-core`, 24 tests pass, rustfmt + clippy clean (verified 2026-12-09, rustc 1.100.1)
 - [~] CI pipeline **authored** (`.github/workflows/ci.yml`) — not yet run on a GitHub runner
 - [ ] Dependency & license review process — drafted in secure-development.md; tooling not wired
 - [x] Unit-test framework for the Rust core — tests written in every module + engine (run `cargo test`)

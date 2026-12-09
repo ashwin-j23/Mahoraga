@@ -85,7 +85,10 @@ mod tests {
         for i in 0..50 {
             last = d.observe(&modify("/home/u/same.doc"), 1_000 + i as u64 * 10);
         }
-        assert!(last.is_none(), "one file changed many times is not mass-encryption");
+        assert!(
+            last.is_none(),
+            "one file changed many times is not mass-encryption"
+        );
     }
 
     #[test]

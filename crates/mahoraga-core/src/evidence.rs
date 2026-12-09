@@ -74,7 +74,11 @@ mod tests {
     fn repeated_same_finding_counts_once() {
         let mut e = Evidence::new(10_000);
         for i in 0..50 {
-            e.add("p1", 1000 + i, &f(Severity::Medium, "code loaded from an unusual place"));
+            e.add(
+                "p1",
+                1000 + i,
+                &f(Severity::Medium, "code loaded from an unusual place"),
+            );
         }
         // 50 identical findings => one Medium (weight 3), not 150.
         assert_eq!(e.score("p1", 1100), 3);
@@ -93,7 +97,11 @@ mod tests {
         let mut e = Evidence::new(1_000);
         e.add("p1", 0, &f(Severity::Critical, "miner"));
         assert_eq!(e.score("p1", 500), 15);
-        assert_eq!(e.score("p1", 2_000), 0, "evidence past the window must not count");
+        assert_eq!(
+            e.score("p1", 2_000),
+            0,
+            "evidence past the window must not count"
+        );
     }
 
     #[test]

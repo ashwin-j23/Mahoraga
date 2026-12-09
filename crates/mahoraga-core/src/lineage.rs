@@ -3,20 +3,46 @@
 use crate::event::{Finding, ProcessEvent, Severity};
 
 const OFFICE_PARENTS: &[&str] = &[
-    "winword", "excel", "powerpnt", "outlook", "soffice", "soffice.bin", "acrord32", "wps",
+    "winword",
+    "excel",
+    "powerpnt",
+    "outlook",
+    "soffice",
+    "soffice.bin",
+    "acrord32",
+    "wps",
 ];
 const BROWSERS: &[&str] = &[
     "chrome", "chromium", "firefox", "msedge", "brave", "opera", "safari",
 ];
 /// Living-off-the-land binaries attackers abuse as the child of a document or browser.
 const LOLBINS: &[&str] = &[
-    "sh", "bash", "zsh", "dash", "powershell", "pwsh", "cmd", "wscript", "cscript", "mshta",
-    "rundll32", "regsvr32", "certutil", "bitsadmin", "curl", "wget", "nc", "ncat", "python",
-    "python3", "perl", "ruby",
+    "sh",
+    "bash",
+    "zsh",
+    "dash",
+    "powershell",
+    "pwsh",
+    "cmd",
+    "wscript",
+    "cscript",
+    "mshta",
+    "rundll32",
+    "regsvr32",
+    "certutil",
+    "bitsadmin",
+    "curl",
+    "wget",
+    "nc",
+    "ncat",
+    "python",
+    "python3",
+    "perl",
+    "ruby",
 ];
 
 fn base(name: &str) -> String {
-    name.rsplit(|c| c == '/' || c == '\\')
+    name.rsplit(['/', '\\'])
         .next()
         .unwrap_or(name)
         .to_lowercase()

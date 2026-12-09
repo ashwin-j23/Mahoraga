@@ -4,8 +4,8 @@
 //! monotonic `now_ms`, so the same events always yield the same decision (reproducible for
 //! tests and audits).
 
-use crate::evidence::Evidence;
 use crate::event::{FileEvent, Finding, NetworkEvent, ProcessEvent};
+use crate::evidence::Evidence;
 use crate::lineage;
 use crate::network::NetworkDetector;
 use crate::policy::{Decision, Mode, Policy};
@@ -89,8 +89,7 @@ mod tests {
     use super::*;
     use crate::event::{FileEvent, FileOp, NetworkEvent, ProcessEvent};
 
-    const EICAR: &[u8] =
-        b"X5O!P%@AP[4\\PZX54(P^)7CC)7}$EICAR-STANDARD-ANTIVIRUS-TEST-FILE!$H+H*";
+    const EICAR: &[u8] = b"X5O!P%@AP[4\\PZX54(P^)7CC)7}$EICAR-STANDARD-ANTIVIRUS-TEST-FILE!$H+H*";
 
     #[test]
     fn eicar_is_detected_by_the_engine() {
