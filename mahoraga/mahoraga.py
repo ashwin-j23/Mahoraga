@@ -145,7 +145,9 @@ DEFAULTS: dict = {
     "mode": "auto",  # auto = act on high-confidence threats, alert = notify only
     "alerts": {
         "dedupe_seconds": 600,
-        "push_min_severity": "high",
+        "push_min_severity": "medium",   # push medium+ events (USB plugged in, new device, suspicious
+                                         # process) to your channels; info/low stay in the live feed only.
+                                         # Set "high" for only serious alerts, or "low"/"info" for everything.
         "ntfy_url": "",
         "ntfy_token": "",
         "discord_webhook": "",
@@ -349,6 +351,7 @@ DEFAULTS: dict = {
         "usb": True,                  # spy / attack USB devices
         "block_badusb": True,         # switch off known attack boards and keyboard+storage/network combos
         "usb_interval_seconds": 5,
+        "announce_reconnects": True,  # alert on EVERY plug-in. False = only the first time a device is ever seen.
     },
 }
 
@@ -5684,6 +5687,7 @@ class SpyGuard:
         if trackers_on:
             threading.Thread(target=self._tracker_loop, name="tracker-watch", daemon=True).start()
         known_usb = None
+        present_usb = None
         last_lan, last_oui, last_android = 0.0, 0.0, 0.0
         while not self.g.stopping.is_set():
             now = time.time()
@@ -5705,13 +5709,19 @@ class SpyGuard:
                     if cfg["usb"]:
                         current = usb_devices()
                         if known_usb is None:
-                            known_usb = read_json(self.dir / "spy_usb.json", None)
-                            if known_usb is None:
-                                known_usb = list(current)
-                        for key in set(current) - set(known_usb):
-                            self.on_usb(key, current[key])
-                        known_usb = sorted(set(known_usb) | set(current))
-                        atomic_write_json(self.dir / "spy_usb.json", known_usb)
+                            known_usb = set(read_json(self.dir / "spy_usb.json", None) or list(current))
+                        if present_usb is None:
+                            present_usb = set(current)  # baseline at startup: already-plugged devices stay silent
+                        # A device in `current` but not in the previous scan was just physically plugged in.
+                        if cfg.get("announce_reconnects", True):
+                            triggered = set(current) - present_usb          # every plug-in
+                        else:
+                            triggered = set(current) - known_usb            # only the first time ever seen
+                        for key in triggered:
+                            self.on_usb(key, current[key], first_seen=key not in known_usb)
+                        known_usb |= set(current)
+                        present_usb = set(current)
+                        atomic_write_json(self.dir / "spy_usb.json", sorted(known_usb))
             except Exception:  # noqa: BLE001
                 log.exception("spy guard error")
             self.g.stopping.wait(cfg["usb_interval_seconds"])
@@ -5861,17 +5871,20 @@ class SpyGuard:
                                      entity={"pid": pid, "exe": exe, "handled": False} if pid else None)
 
     # -- USB spy hardware ------------------------------------------------------------------
-    def on_usb(self, key: str, dev: dict) -> None:
+    def on_usb(self, key: str, dev: dict, first_seen: bool = True) -> None:
         sev, why = usb_verdict(dev)
+        if sev in ("info", "low"):
+            sev = "medium"  # a device being plugged in is worth a notification even when it looks benign
         action = ""
         if sev in ("critical", "high") and self.g.auto and self.cfg["block_badusb"] and \
                 (sev == "critical" or "keyboard" in why):
             action = " | DEVICE SWITCHED OFF" if block_usb(dev["block_handle"]) else " | could not switch it off - UNPLUG IT"
         elif sev in ("critical", "high"):
             action = f" | switch it off: mahoraga spy block-usb \"{dev['block_handle']}\""
-        self.g.alerter.alert(sev if sev != "info" else "low", "spy", f"USB device connected: {dev['name']}",
+        verb = "connected" if first_seen else "reconnected"
+        self.g.alerter.alert(sev, "spy", f"USB device {verb}: {dev['name']}",
                              f"{why} [{dev['vid']}:{dev['pid']}]{action}. If you didn't plug this in, unplug it and "
-                             "check the cable/ports for anything unfamiliar.", key=f"usb|{key}", dedupe=3600)
+                             "check the cable/ports for anything unfamiliar.", key=f"usb|{key}", dedupe=30)
 
     # -- Android stalkerware ----------------------------------------------------------------
     def check_stalkerware(self) -> None:

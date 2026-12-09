@@ -10,8 +10,10 @@ mode: auto
 
 # ---------------------------------------------------------------- alerts
 alerts:
-  # Alerts at or above this level are pushed to you: info | low | medium | high | critical
-  push_min_severity: high
+  # Alerts at or above this level are pushed to your notification channels: info | low | medium | high | critical
+  # medium = you get USB plug-ins, new devices and suspicious processes on your phone/Discord/etc.;
+  # info/low stay in the live events feed only. Use "high" for only serious alerts, "low" for everything.
+  push_min_severity: medium
   dedupe_seconds: 600
 
   # PHONE ALERTS (recommended): install the free "ntfy" app, subscribe to a long random
@@ -131,3 +133,4 @@ spy:
   trackers: auto               # Bluetooth trackers following you (auto = laptops only)
   kill_sneaky_av: true         # kill hidden programs that use your camera/microphone
   block_badusb: true           # switch off BadUSB boards and keyboard+storage/network USB combos
+  announce_reconnects: true    # alert on every USB plug-in (false = only the first time a device is ever seen)
