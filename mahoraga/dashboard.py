@@ -448,9 +448,16 @@ PAGE = r"""<!doctype html><html lang="en"><head><meta charset="utf-8">
   <span class="pill" id="p-plat">…</span>
   <span class="pill" id="p-iso">…</span>
   <span class="pill" id="p-upd">updated …</span>
+  <button id="customize" class="gear" title="Rearrange, resize and hide panels">&#9634; Customize</button>
   <button id="gear" class="gear" title="Open settings">&#9881; Settings</button>
 </header>
 <div id="banner"></div>
+<div id="editbar">
+  <span class="msg">Customizing — drag the ⠿ grip to reorder, use 1·2·3 to resize, ✕ to hide.</span>
+  <div id="edit-tray"></div>
+  <button id="edit-reset">Reset</button>
+  <button id="edit-done" class="primary">Done</button>
+</div>
 <main>
   <section class="card wide tilewrap" id="statrow">
     <div class="tiles" id="tiles"></div>
@@ -741,6 +748,32 @@ main{max-width:1600px;margin:0 auto;padding:20px;display:grid;gap:18px;align-ite
 @media (max-width:1100px){main{grid-template-columns:1fr 1fr}.span2{grid-column:1/-1}}
 section[id]{scroll-margin-top:78px}
 
+/* ---- Customize (Grafana-style) mode: drag to reorder, resize 1/2/3 cols, hide/show ---- */
+.panel-hidden{display:none!important}
+.customizing main>.card:not(.settings-card){outline:1px dashed var(--line2);cursor:default}
+.customizing .card.drag-over{outline:2px dashed var(--violet)}
+.card.dragging{opacity:.5}
+.paneltools{display:none}
+.customizing .paneltools{display:flex;position:absolute;top:8px;right:8px;z-index:4;gap:4px;align-items:center;
+  background:rgba(14,11,24,.9);border:1px solid var(--line2);border-radius:10px;padding:3px 5px;
+  backdrop-filter:blur(8px);-webkit-backdrop-filter:blur(8px)}
+.paneltools button{font-size:11px;font-weight:700;padding:3px 7px;border-radius:7px;line-height:1;
+  color:var(--ink2);background:var(--glass-2);border:1px solid var(--line2);cursor:pointer}
+.paneltools button:hover{border-color:var(--violet2);color:#fff}
+.paneltools .pt-span.active{background:rgba(139,92,246,.3);color:#fff;border-color:var(--violet2)}
+.paneltools .grip{cursor:grab;color:var(--mut);padding:0 2px;font-size:14px;user-select:none}
+.paneltools .pt-hide{color:var(--bad)}
+/* floating edit bar */
+#editbar{display:none;position:fixed;left:50%;transform:translateX(-50%);bottom:18px;z-index:40;gap:10px;
+  align-items:center;background:rgba(20,16,32,.92);border:1px solid var(--line2);border-radius:14px;
+  padding:9px 14px;box-shadow:0 20px 50px -20px rgba(0,0,0,.95);backdrop-filter:blur(14px)}
+.customizing #editbar{display:flex}
+#editbar .msg{font-size:12.5px;color:var(--ink2)}
+#edit-tray{display:flex;gap:6px;flex-wrap:wrap;max-width:46vw}
+#edit-tray .traychip{font-size:11px;font-weight:600;color:var(--ink2);background:var(--glass-2);
+  border:1px solid var(--line2);border-radius:999px;padding:3px 10px;cursor:pointer}
+#edit-tray .traychip:hover{border-color:var(--violet2);color:#fff}
+
 /* glass cards */
 .card{position:relative;padding:18px;border-radius:var(--r);
   background:linear-gradient(180deg,rgba(255,255,255,.065),rgba(255,255,255,.022));
@@ -978,6 +1011,7 @@ async function waitForJob(id, busy){
 }
 // Delegated click handler: buttons declare data-act / data-args / data-confirm (no inline JS).
 document.addEventListener('click', ev=>{
+  if(document.body.classList.contains('customizing')) return;   // ignore actions while editing layout
   const b = ev.target.closest('[data-act]'); if(!b) return;
   const spec = b.getAttribute('data-args');
   const args = {};
@@ -1209,6 +1243,84 @@ function showSettings(on){
 $('gear').addEventListener('click', ()=>showSettings(true));
 const _gb = $('gear-back'); if(_gb) _gb.addEventListener('click', ()=>showSettings(false));
 window.addEventListener('hashchange', ()=>showSettings(location.hash==='#settings'));
+
+// ---- Customize mode: Grafana-style panel layout (reorder / resize / hide), saved per browser ----
+const LKEY='mh.layout.v1';
+function panels(){ return [...document.querySelectorAll('main > section:not(.settings-card)')]; }
+function slug(s){ return (s||'').toLowerCase().replace(/[^a-z0-9]+/g,'-').replace(/^-+|-+$/g,''); }
+function loadLayout(){ try{ return JSON.parse(localStorage.getItem(LKEY))||{}; }catch(e){ return {}; } }
+function saveLayout(l){ try{ localStorage.setItem(LKEY, JSON.stringify(l)); }catch(e){} }
+function curLayout(){ const l=loadLayout(); l.order=l.order||[]; l.span=l.span||{}; l.hidden=l.hidden||[]; return l; }
+function initPanels(){
+  panels().forEach(p=>{
+    if(!p.dataset.panel){
+      const h=p.querySelector('h2');
+      p.dataset.panel = p.id || slug(h&&h.textContent) || ('panel-'+Math.random().toString(36).slice(2,7));
+      p.dataset.title = p.id==='statrow' ? 'Status tiles' : ((h&&h.textContent.replace(/\s+/g,' ').trim())||p.dataset.panel);
+      p.dataset.defspan = p.classList.contains('wide')?'3':(p.classList.contains('span2')?'2':'1');
+    }
+    if(!p.querySelector('.paneltools')){
+      const t=document.createElement('div'); t.className='paneltools';
+      t.innerHTML='<span class="grip" title="Drag to move">⠿</span>'+
+        '<button class="pt-span" data-span="1" title="One column">1</button>'+
+        '<button class="pt-span" data-span="2" title="Two columns">2</button>'+
+        '<button class="pt-span" data-span="3" title="Full width">3</button>'+
+        '<button class="pt-hide" title="Hide this panel">✕</button>';
+      p.appendChild(t);
+    }
+  });
+}
+function applyLayout(){
+  const main=document.querySelector('main'); const l=curLayout();
+  const by={}; panels().forEach(p=>by[p.dataset.panel]=p);
+  const order=l.order.filter(k=>by[k]);
+  panels().forEach(p=>{ if(!order.includes(p.dataset.panel)) order.push(p.dataset.panel); });
+  order.forEach(k=>{ const p=by[k]; if(!p) return;
+    p.classList.remove('span2','wide');
+    const sp=l.span[k]||p.dataset.defspan;
+    if(sp==='2') p.classList.add('span2'); else if(sp==='3') p.classList.add('wide');
+    p.classList.toggle('panel-hidden', l.hidden.includes(k));
+    p.querySelectorAll('.pt-span').forEach(b=>b.classList.toggle('active', b.dataset.span===sp));
+    main.appendChild(p);
+  });
+  renderTray(l);
+}
+function renderTray(l){
+  const tray=$('edit-tray'); if(!tray) return;
+  const chips=(l.hidden||[]).map(k=>{ const p=panels().find(x=>x.dataset.panel===k);
+    return p?`<span class="traychip" data-show="${esc(k)}">+ ${esc(p.dataset.title)}</span>`:''; }).join('');
+  tray.innerHTML = chips ? ('Hidden: '+chips) : '';
+}
+function setSpan(k,sp){ const l=curLayout(); l.span[k]=sp; saveLayout(l); applyLayout(); }
+function hidePanel(k){ const l=curLayout(); if(!l.hidden.includes(k)) l.hidden.push(k); saveLayout(l); applyLayout(); }
+function showPanel(k){ const l=curLayout(); l.hidden=l.hidden.filter(x=>x!==k); saveLayout(l); applyLayout(); }
+function saveOrder(){ const l=curLayout(); l.order=panels().map(p=>p.dataset.panel); saveLayout(l); }
+function setEditing(on){ document.body.classList.toggle('customizing', on);
+  panels().forEach(p=>p.setAttribute('draggable', on?'true':'false')); if(on) applyLayout(); }
+
+document.addEventListener('click', ev=>{
+  const sp=ev.target.closest('.pt-span'); if(sp){ setSpan(sp.closest('section').dataset.panel, sp.dataset.span); return; }
+  const hd=ev.target.closest('.pt-hide'); if(hd){ hidePanel(hd.closest('section').dataset.panel); return; }
+  const sh=ev.target.closest('[data-show]'); if(sh){ showPanel(sh.getAttribute('data-show')); return; }
+});
+$('customize').addEventListener('click', ()=>setEditing(!document.body.classList.contains('customizing')));
+$('edit-done').addEventListener('click', ()=>setEditing(false));
+$('edit-reset').addEventListener('click', ()=>{ if(confirm('Reset the dashboard layout to its default?')){ localStorage.removeItem(LKEY); location.reload(); } });
+
+let dragEl=null;
+document.addEventListener('dragstart', e=>{ if(!document.body.classList.contains('customizing')) return;
+  const p=e.target.closest('main > section'); if(!p||p.classList.contains('settings-card')) return;
+  dragEl=p; p.classList.add('dragging'); e.dataTransfer.effectAllowed='move'; });
+document.addEventListener('dragend', ()=>{ if(dragEl){ dragEl.classList.remove('dragging'); dragEl=null; saveOrder(); }
+  panels().forEach(p=>p.classList.remove('drag-over')); });
+document.addEventListener('dragover', e=>{ if(!dragEl) return;
+  const p=e.target.closest('main > section'); if(!p||p===dragEl||p.classList.contains('settings-card')) return;
+  e.preventDefault();
+  panels().forEach(x=>{ if(x!==p) x.classList.remove('drag-over'); }); p.classList.add('drag-over');
+  const r=p.getBoundingClientRect(); const after=(e.clientY-r.top)>r.height/2;
+  document.querySelector('main').insertBefore(dragEl, after?p.nextSibling:p); });
+
+initPanels(); applyLayout();
 
 // Show/hide the masked secret fields (webhook URLs and tokens are secrets).
 const SECRET_IDS=['ch-ntfy_url','ch-ntfy_token','ch-discord_webhook','ch-webhook_url','ch-telegram_bot_token'];
