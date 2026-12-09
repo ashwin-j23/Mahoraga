@@ -14,9 +14,11 @@
 //! but does not enforce until a capability has earned it.
 
 pub mod agent;
+pub mod export;
 pub mod fs_poll;
 pub mod linux;
 pub mod source;
 
 pub use agent::{ActionSink, Agent, DecisionRecord, LogSink};
+pub use export::Exporter;
 pub use source::{AgentEvent, Source};

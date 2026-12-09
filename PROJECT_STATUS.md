@@ -81,7 +81,7 @@ Legend: ✅ done & tested · 🟡 prototyped in Python (needs Rust reimplementat
 | Phase | Target | Status | Notes |
 |---|---|---|---|
 | 1 | Architecture & engineering foundation | 🟡 | Doc set done. Rust workspace **builds & tests green** (24 tests, rustfmt + clippy clean, rustc 1.100.1). CI authored; not yet run on a GitHub runner. |
-| 2 | Core engine (Rust workspace, event bus) | 🟡 | `crates/mahoraga-core` + `crates/mahoraga-agent` compile; **44 tests pass** (36 core + 8 agent). Detectors: signatures, ransomware, process lineage, **persistence**, **fileless execution**, network/C2. Native fanotify/eBPF backend + wiring to the live daemon still ⬜. |
+| 2 | Core engine (Rust workspace, event bus) | 🟡 | `crates/mahoraga-core` + `crates/mahoraga-agent` compile; **47 tests pass** (36 core + 11 agent). Detectors: signatures, ransomware, process lineage, **persistence**, **fileless execution**, network/C2. Agent emits the `mahoraga.export/1` feed (`MAHORAGA_EXPORT=<path>`). Native fanotify/eBPF backend + wiring to the live daemon still ⬜. |
 | 3 | Malware scanning (hashing, YARA, ClamAV) | 🟡 | Hash + external-engine hook prototyped; YARA/ClamAV crates ⬜. |
 | 4 | Real-time protection (fs/download/USB/process) | 🟡 | `mahoraga-agent` collects new processes + established TCP from `/proc` and polls watched dirs (userspace, no root, observation-only). fanotify/eBPF, USB, download-scan ⬜. |
 | 5 | Behavioural detection | 🟡 | Heuristics prototyped in Python. |
@@ -104,7 +104,7 @@ Legend: ✅ done & tested · 🟡 prototyped in Python (needs Rust reimplementat
 - [x] Security requirements established → [`docs/security/security-requirements.md`](docs/security/security-requirements.md)
 - [x] Secure-development standard written → [`docs/security/secure-development.md`](docs/security/secure-development.md)
 - [x] Architecture decisions recorded → [`docs/decisions/architecture-decisions.md`](docs/decisions/architecture-decisions.md)
-- [x] Rust workspace **builds & tests green** — `mahoraga-core` + `mahoraga-agent`, **44 tests** pass, rustfmt + clippy clean (verified 2026-12-09, rustc 1.100.1)
+- [x] Rust workspace **builds & tests green** — `mahoraga-core` + `mahoraga-agent`, **47 tests** pass, rustfmt + clippy clean (verified 2026-12-09, rustc 1.100.1)
 - [~] CI pipeline **authored** (`.github/workflows/ci.yml`) — not yet run on a GitHub runner
 - [ ] Dependency & license review process — drafted in secure-development.md; tooling not wired
 - [x] Unit-test framework for the Rust core — tests written in every module + engine (run `cargo test`)
