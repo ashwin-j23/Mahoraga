@@ -1669,8 +1669,11 @@ ARCHIVE_RISKY_EXTS = {".exe", ".scr", ".com", ".bat", ".cmd", ".js", ".jse", ".v
                       ".ps1", ".msi", ".dll", ".jar", ".apk", ".sh", ".elf", ".bin", ".run", ".appimage", ".iso",
                       ".img", ".vhd", ".vhdx", ".one", ".cpl", ".html", ".htm", ".svg", ".pdf", ".docm", ".xlsm",
                       ".command", ".pkg", ".dmg", ".py", ".pl", ".php", ".xll"}
-CRACK_RX = re.compile(r"(crack|keygen|activator|kmspico|kms_?auto|patcher|cheat|aimbot|wallhack|robux|"
-                      r"generator|unlocker|hacked|loader|injector|spoofer)", re.I)
+CRACK_RX = re.compile(r"\b(crack|keygen|activator|kmspico|kms_?auto|patcher|cheat|aimbot|wallhack|robux|"
+                      r"generator|unlocker|hacked|loader|injector|spoofer)\b", re.I)
+# Compiled shared libraries / language extension modules are build artifacts, not pirated apps;
+# never run the "cracked software" name heuristic on them (e.g. numpy's _generator.so). (DEF: false positives)
+LIBRARY_RX = re.compile(r"(\.so(\.\d+)*|\.dylib|\.pyd|\.cpython-\d+|\.node)$|\.cpython-", re.I)
 APK_PERMS = [
     ("BIND_ACCESSIBILITY_SERVICE", 25, "use Accessibility (read your screen and tap for you)"),
     ("SYSTEM_ALERT_WINDOW", 10, "draw over other apps (fake login overlays)"),
@@ -1807,7 +1810,7 @@ def deep_inspect(path: str, head: bytes, st, member_check=None, nested: bool = F
     if is_bin:
         if len(head) > 64 * 1024 and entropy(head[:1024 * 1024]) > 7.4:
             add(20, "Encrypted/packed program (hides its code from antivirus)")
-        if CRACK_RX.search(name):
+        if CRACK_RX.search(name) and not LIBRARY_RX.search(name):
             add(25, "Cracked software / keygen / cheat (a top source of malware)")
     elif ext in SCRIPT_EXTS or head[:2] == b"#!":
         if re.search(rb"[A-Za-z0-9+/]{3000,}={0,2}", head):
@@ -4786,9 +4789,9 @@ def analyze_sample(data: bytes, name: str, reasons=None) -> dict:
         m = rx.search(joined)
         if m:
             caps.append({"tag": tag, "what": desc, "evidence": m.group(0)[:80]})
-    if not caps:  # nothing matched in the strings: still report why the scanner caught it
-        caps = [{"tag": "detected", "what": "flagged by the scanner", "evidence": str(r)[:80]}
-                for r in (reasons or [])][:5]
+    if not caps:  # nothing matched in the strings: still report why the scanner caught it, once
+        why = "; ".join(str(r) for r in (reasons or []))[:200] or "no identifying strings"
+        caps = [{"tag": "detected", "what": "flagged by the scanner", "evidence": why}]
     family = None
     for reason in reasons or []:
         m = re.search(r"(?:ClamAV|Defender):\s*(?:[\w-]+[:.])*?([A-Z][A-Za-z0-9]+)[.!/-]", reason)

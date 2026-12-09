@@ -394,8 +394,16 @@ PAGE = r"""<!doctype html><html lang="en"><head><meta charset="utf-8">
     <div class="grid" id="svc"></div>
   </section>
 
-  <section class="card wide" id="events">
+  <section class="card span2" id="events">
     <h2>Live events</h2>
+    <div class="feedbar">
+      <input id="feed-q" placeholder="Search events…" autocomplete="off" aria-label="Search events">
+      <span class="fchip on" data-sev="critical">Critical</span>
+      <span class="fchip on" data-sev="high">High</span>
+      <span class="fchip on" data-sev="medium">Medium</span>
+      <span class="fchip on" data-sev="low">Low</span>
+      <span class="fchip on" data-sev="info">Info</span>
+    </div>
     <div class="feed" id="feed"></div>
   </section>
 
@@ -425,9 +433,9 @@ PAGE = r"""<!doctype html><html lang="en"><head><meta charset="utf-8">
     <div class="field">
       <label for="scan-path">Folder or file to scan</label>
       <div class="row">
-        <input class="g" id="scan-path" placeholder="/home/you/Downloads" autocomplete="off">
+        <input class="g" id="scan-path" placeholder="e.g. Downloads" autocomplete="off" spellcheck="false">
         <label class="ck" for="scan-q"><input type="checkbox" id="scan-q"> Clean infected files (move to vault)</label>
-        <button class="go" data-act="scan" data-args='{"path":"scan-path","quarantine":"scan-q"}'>Scan</button>
+        <button class="primary" data-act="scan" data-args='{"path":"scan-path","quarantine":"scan-q"}'>Scan</button>
       </div>
     </div>
     <div class="field">
@@ -472,7 +480,8 @@ PAGE = r"""<!doctype html><html lang="en"><head><meta charset="utf-8">
   </section>
 
   <section class="card">
-    <h2>Threat intel <small class="note">(downloaded feeds — separate from what the AI learns)</small></h2>
+    <h2>Threat intel</h2>
+    <small class="note">Downloaded blocklist feeds — separate from what the AI learns.</small>
     <div class="field">
       <label for="intel-ip">IP address to check against blocklists</label>
       <div class="row">
@@ -524,7 +533,7 @@ PAGE = r"""<!doctype html><html lang="en"><head><meta charset="utf-8">
     <pre id="spy"></pre>
   </section>
 
-  <section class="card">
+  <section class="card span2">
     <h2>What the AI decided</h2>
     <pre id="dec"></pre>
   </section>
@@ -644,10 +653,9 @@ header h1{font-size:16px;margin:0 8px 0 2px;font-weight:700;letter-spacing:-.02e
 .pill{font-size:12px;color:var(--ink2);background:var(--glass);border:1px solid var(--line);
   border-radius:999px;padding:4px 11px;line-height:1.3;font-variant-numeric:tabular-nums}
 .pill.stale{color:var(--warn);border-color:rgba(242,193,78,.4)}
-.gear{margin-left:auto;font-weight:600;color:#fff;cursor:pointer;white-space:nowrap;
-  background:linear-gradient(180deg,var(--violet),var(--violet3));border:0;border-radius:999px;padding:9px 17px;
-  box-shadow:0 8px 22px -8px var(--glow)}
-.gear:hover{filter:brightness(1.09)}
+.gear{margin-left:auto;font-weight:600;color:var(--ink);cursor:pointer;white-space:nowrap;
+  background:var(--glass-2);border:1px solid var(--line2);border-radius:999px;padding:8px 16px}
+.gear:hover{border-color:var(--violet2);background:rgba(139,92,246,.16)}
 #gear-back{margin-left:auto}
 
 /* dashboard / settings view switch */
@@ -663,8 +671,10 @@ body.show-settings .settings-card{display:block}
 
 /* layout */
 main{max-width:1600px;margin:0 auto;padding:20px;display:grid;gap:18px;align-items:start;
-  grid-template-columns:repeat(auto-fill,minmax(360px,1fr))}
+  grid-template-columns:repeat(3,minmax(0,1fr));grid-auto-flow:row dense}
 .wide{grid-column:1/-1}
+.span2{grid-column:span 2}
+@media (max-width:1100px){main{grid-template-columns:1fr 1fr}.span2{grid-column:1/-1}}
 section[id]{scroll-margin-top:78px}
 
 /* glass cards */
@@ -709,8 +719,12 @@ small.note,.note{color:var(--mut);font-weight:400}
 button{font:inherit;font-weight:600;color:var(--ink);cursor:pointer;border-radius:var(--r-sm);padding:9px 15px;
   background:var(--glass-2);border:1px solid var(--line2);transition:.14s}
 button:hover{border-color:var(--violet2);background:rgba(139,92,246,.16)}
-button.go{color:#fff;border:0;background:linear-gradient(180deg,var(--violet),var(--violet3));box-shadow:0 8px 22px -8px var(--glow)}
-button.go:hover{filter:brightness(1.09);background:linear-gradient(180deg,var(--violet),var(--violet3))}
+/* Colour carries meaning: purple = the one main action per card; neutral = safe / undo
+   actions (Un-isolate, Restore, Trust, Self test); red = destructive. */
+button.primary{color:#fff;border:0;background:linear-gradient(180deg,var(--violet),var(--violet3));box-shadow:0 8px 22px -8px var(--glow)}
+button.primary:hover{filter:brightness(1.09);background:linear-gradient(180deg,var(--violet),var(--violet3))}
+button.go{color:var(--ink);background:var(--glass-2);border:1px solid var(--line2)}
+button.go:hover{border-color:var(--violet2);background:rgba(139,92,246,.16)}
 button.danger{color:#fff;border:0;background:linear-gradient(180deg,#ff6b7a,#d6455a);box-shadow:0 8px 20px -8px rgba(255,107,122,.5)}
 button.danger:hover{filter:brightness(1.08);background:linear-gradient(180deg,#ff6b7a,#d6455a)}
 button.busy{opacity:.6;cursor:progress}
@@ -741,8 +755,8 @@ details{margin-top:8px}details summary{cursor:pointer;color:var(--mut);font-size
 .dblock .dl b{color:var(--ink2);font-weight:500}
 .plain{white-space:pre-wrap;word-break:break-word}
 
-/* KPI stat tiles */
-.tilewrap{padding:14px}
+/* KPI stat tiles — the row itself is not a card (no double border) */
+.tilewrap{padding:0;background:none;border:0;box-shadow:none;backdrop-filter:none;-webkit-backdrop-filter:none}
 .tiles{display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:12px}
 .tile{position:relative;overflow:hidden;padding:15px 16px;border-radius:14px;
   background:linear-gradient(180deg,rgba(255,255,255,.07),rgba(255,255,255,.02));
@@ -764,6 +778,27 @@ details{margin-top:8px}details summary{cursor:pointer;color:var(--mut);font-size
 .sevpill.critical{color:#fff;background:var(--crit);border-color:transparent}
 .sevpill.high{color:#fff;background:var(--bad);border-color:transparent}
 .sevpill.medium{color:#2a2208;background:var(--warn);border-color:transparent}
+
+/* alert counters as chips, most-severe first */
+.counts{display:flex;flex-wrap:wrap;gap:8px;margin-top:4px}
+.cchip{display:inline-flex;align-items:center;gap:6px;font-size:12px;font-weight:600;color:var(--ink2);
+  background:rgba(0,0,0,.25);border:1px solid var(--line2);border-radius:999px;padding:3px 10px}
+.cchip b{font-variant-numeric:tabular-nums;color:#fff}
+.cchip .d{width:8px;height:8px;border-radius:50%;background:var(--mut)}
+.cchip.critical .d{background:var(--crit)} .cchip.high .d{background:var(--bad)}
+.cchip.medium .d{background:var(--warn)} .cchip.low .d{background:var(--violet2)} .cchip.info .d{background:var(--ok)}
+/* collapsed module health */
+.health{color:var(--ink2);font-weight:600}
+.health summary{cursor:pointer;list-style:none;color:var(--ink2)}
+.health summary::-webkit-details-marker{display:none}
+.health[open] summary{margin-bottom:6px}
+.health .down{color:var(--bad)}
+/* event filter bar */
+.feedbar{display:flex;gap:7px;align-items:center;flex-wrap:wrap;margin-bottom:10px}
+.feedbar input{flex:1 1 150px;padding:6px 10px;font-size:12.5px}
+.fchip{font-size:11px;font-weight:600;color:var(--ink2);background:rgba(0,0,0,.25);border:1px solid var(--line2);
+  border-radius:999px;padding:4px 10px;cursor:pointer;user-select:none}
+.fchip.on{color:#fff;background:rgba(139,92,246,.28);border-color:var(--violet2)}
 
 /* settings page */
 .set-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:13px 16px}
@@ -813,7 +848,18 @@ function humanize(text){
   t = t.replace(/(?:\/[^\s|)'",]+){2,}/g, m => shortPath(m));                                     // shorten long paths
   for(const [re,sub] of JARGON) t = t.replace(re, sub);
   t = t.replace(/\s*\|\s*/g,' — ').replace(/\s*\[(high|medium|low|critical|info)\]/gi,' ($1 risk)');
+  t = t.replace(/\bEt Compromised\b/g,'ET Compromised');   // Emerging Threats feed name, not "Et"
   return t.replace(/[ \t]{2,}/g,' ').replace(/ +\n/g,'\n').trim();
+}
+// "31 min ago" from an ISO or "YYYY-MM-DD HH:MM:SS" timestamp; full time stays on hover.
+function timeAgo(ts){
+  if(!ts) return '';
+  const d = new Date(/[zZ]|[+-]\d\d:?\d\d$/.test(ts) ? ts : ts.replace(' ','T'));
+  if(isNaN(d)) return ts;
+  let s = Math.round((Date.now()-d.getTime())/1000);
+  if(s<0) s=0;
+  const u = s<60?[s,'s'] : s<3600?[Math.round(s/60),'min'] : s<86400?[Math.round(s/3600),'h'] : [Math.round(s/86400),'d'];
+  return u[0]+(u[1]==='min'?' min':u[1])+' ago';
 }
 const DVERB = {stopped:'Stopped a program', 'left running':'Allowed a program to keep running',
   banned:'Blocked an address', unbanned:'Unblocked an address', responded:'Responded to a detected threat',
@@ -902,6 +948,8 @@ async function saveSettings(){
 }
 
 function kv(k,val){return `<div class="kv"><span class="mut">${esc(k)}</span><b>${esc(val)}</b></div>`;}
+function kvTime(k,ts){ if(!ts) return kv(k,'—');
+  return `<div class="kv"><span class="mut">${esc(k)}</span><b title="${esc(ts)}">${esc(timeAgo(ts))}</b></div>`; }
 function pretty(k){return LABELS[k] || k.replace(/_/g,' ').replace(/\b\w/g,c=>c.toUpperCase());}
 function renderObj(elId, text, caption){
   const el=$(elId); let obj=null;
@@ -945,6 +993,23 @@ function renderTiles(s, st){
 }
 function banner(msg){const b=$('banner'); if(msg){b.textContent=msg;b.classList.add('show');} else {b.textContent='';b.classList.remove('show');}}
 
+// --- Live events: filter by severity chips + search, keep newest at top ---
+let ALL_EVENTS = [];
+const SEV_OFF = new Set();       // severities the user has toggled off
+function renderFeed(){
+  const q = ($('feed-q').value||'').trim().toLowerCase();
+  const rows = ALL_EVENTS.filter(e=>{
+    if(SEV_OFF.has(e.severity)) return false;
+    if(!q) return true;
+    return (humanize(e.title)+' '+humanize(e.detail||'')+' '+(e.category||'')).toLowerCase().includes(q);
+  });
+  $('feed').innerHTML = rows.map(e=>`<div class="ev ${esc(e.severity)}">
+      <div class="t"><span class="sevpill ${esc(e.severity)}">${esc(e.severity)}</span><span title="${esc(e.time)}">${esc(timeAgo(e.time))}</span> · ${esc(e.category)}</div>
+      <div class="ti">${esc(humanize(e.title))}</div>${e.detail?`<div class="d">${esc(humanize(e.detail))}</div>`:''}</div>`).join('')
+    || (ALL_EVENTS.length ? '<span class="mut">No events match this filter.</span>'
+                          : '<span class="mut">No events yet — nothing suspicious has happened.</span>');
+}
+
 async function load(){
   try{
     const r = await fetch('api/state',{credentials:'same-origin'});
@@ -972,20 +1037,31 @@ async function load(){
     let svc = kv('running', s.running?'yes':'NO');
     svc += kv('version', st.version||'?');
     svc += kv('mode', st.mode||s.config_mode||'?');
-    svc += kv('started', st.started||'—');
+    svc += kvTime('started', st.started);
     svc += kv('engines', (st.engines||[]).join(', ')||'heuristics only');
-    svc += kv('watched', (st.watched_paths||[]).length+' folders');
+    svc += kv('watching', (st.watched_paths||[]).length+' folders');
     svc += kv('decoys', st.decoys??'—');
     if(st.ai) svc += kv('AI model', st.ai.trained?'on (trained)':(st.ai.enabled?('on (learning '+st.ai.learning_progress+'%)'):'off'));
-    svc += kv('auto-response', (st.mode||s.config_mode)==='auto'?'ON (acts automatically)':'off (alert only)');
-    for(const [k,val] of Object.entries(comp)) svc += kv(k, val?'ok':'down');
-    const stats = st.stats||{}; for(const [k,val] of Object.entries(stats)) svc += kv(k, val);
-    const al = st.alerts||{}; for(const [k,val] of Object.entries(al)) svc += kv('alerts since start · '+k, val);
+    svc += kv('auto-response', (st.mode||s.config_mode)==='auto'?'on (acts automatically)':'off (alert only)');
+    const stats = st.stats||{}; for(const [k,val] of Object.entries(stats)) svc += kv(pretty(k), val);
+    // Module health: one green line that expands; only failures take space.
+    const comps = Object.entries(comp), down = comps.filter(([,v])=>!v);
+    if(comps.length){
+      const label = down.length ? ('⚠ '+down.length+' of '+comps.length+' modules down') : ('✅ '+comps.length+'/'+comps.length+' modules healthy');
+      svc += '<details class="health"'+(down.length?' open':'')+'><summary>'+esc(label)+'</summary>'
+        + comps.map(([k,v])=>`<div class="kv"><span class="mut">${esc(pretty(k))}</span><b class="${v?'':'down'}">${v?'ok':'down'}</b></div>`).join('')
+        + '</details>';
+    }
+    // Alert counters as coloured chips, most-severe first (the engine already orders them).
+    const al = st.alerts||{}, chips = Object.entries(al);
+    if(chips.length){
+      svc += '<div class="kv"><span class="mut">alerts since start</span></div><div class="counts">'
+        + chips.map(([k,v])=>`<span class="cchip ${esc(k)}"><span class="d"></span>${esc(k)} <b>${esc(v)}</b></span>`).join('')
+        + '</div>';
+    }
     $('svc').innerHTML = svc;
-    $('feed').innerHTML = (s.events||[]).map(e=>`<div class="ev ${esc(e.severity)}">
-      <div class="t"><span class="sevpill ${esc(e.severity)}">${esc(e.severity)}</span>${esc(e.time)} · ${esc(e.category)}</div>
-      <div class="ti">${esc(humanize(e.title))}</div>${e.detail?`<div class="d">${esc(humanize(e.detail))}</div>`:''}</div>`).join('')
-      || '<span class="mut">No events yet — nothing suspicious has happened.</span>';
+    ALL_EVENTS = s.events||[];
+    renderFeed();
     $('quar').textContent = s.quarantine||'(empty)';
     $('bans').textContent = s.bans||'(none)';
     $('iso').textContent = s.isolation||'';
@@ -993,8 +1069,10 @@ async function load(){
       const verb = DVERB[(d.decision||'').toLowerCase()] ||
         (d.decision?d.decision.charAt(0).toUpperCase()+d.decision.slice(1):'Decision');
       const tgt = humanize(d.target||'');
-      const when = d.time?`<div class="dl">${esc(d.time)}</div>`:'';
-      const why = (d.because&&d.because.length)?`<div class="dl">Why: <b>${esc(humanize(d.because.join('; ')))}</b></div>`:'';
+      const when = d.time?`<div class="dl" title="${esc(d.time)}">${esc(timeAgo(d.time))}</div>`:'';
+      // Only show "Why" when the reason adds something beyond the title already shown.
+      const whyTxt = (d.because&&d.because.length)?humanize(d.because.join('; ')):'';
+      const why = (whyTxt && whyTxt!==tgt)?`<div class="dl">Why: <b>${esc(whyTxt)}</b></div>`:'';
       const did = (d.actions&&d.actions.length)?`<div class="dl">What it did: <b>${esc(humanize(d.actions.join('; ')))}</b></div>`:'';
       return `<div class="dblock">${when}<div class="dh">${esc(verb)}${tgt?': '+esc(tgt):''}</div>${why}${did}</div>`;
     }).join('')||'<span class="mut">Nothing yet — Mahoraga hasn\'t had to step in.</span>';
@@ -1036,6 +1114,15 @@ const SECRET_IDS=['ch-ntfy_url','ch-ntfy_token','ch-discord_webhook','ch-webhook
 $('show-secrets').addEventListener('change', e=>{
   for(const id of SECRET_IDS){ const el=$(id); if(el) el.type = e.target.checked?'text':'password'; }
 });
+
+// Live-events filter bar: severity chips toggle, search box filters as you type.
+document.querySelectorAll('.feedbar .fchip').forEach(c=>c.addEventListener('click', ()=>{
+  const sev=c.getAttribute('data-sev');
+  if(SEV_OFF.has(sev)){ SEV_OFF.delete(sev); c.classList.add('on'); }
+  else { SEV_OFF.add(sev); c.classList.remove('on'); }
+  renderFeed();
+}));
+$('feed-q').addEventListener('input', renderFeed);
 
 $('set-save').addEventListener('click', saveSettings);
 $('set-reload').addEventListener('click', ()=>{ loadSettings(); $('restart-badge').hidden=true; $('set-msg').textContent=''; });
