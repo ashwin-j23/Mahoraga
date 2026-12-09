@@ -955,6 +955,11 @@ load(); setInterval(load, 3000);
 # Web server
 # ----------------------------------------------------------------------------------------
 COOKIE = "mh_token"
+# Idle lifetime of the login cookie. It is refreshed on every /api/state poll (see
+# _session_cookie), so a dashboard left open never expires - this is only how long a
+# CLOSED tab stays signed in. The one-time token is the real secret; rotate it with
+# --new-token to invalidate every open session at once.
+COOKIE_MAX_AGE = 60 * 60 * 24 * 30  # 30 days
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -1027,6 +1032,14 @@ class Handler(BaseHTTPRequestHandler):
         site = self.headers.get("Sec-Fetch-Site")
         return site in (None, "same-origin", "none")
 
+    def _session_cookie(self):
+        """The login cookie, with a fresh Max-Age. Re-sent on every poll so an open
+        dashboard keeps renewing itself and never hits 'session expired'."""
+        cookie = f"{COOKIE}={self.token}; HttpOnly; SameSite=Strict; Path=/; Max-Age={COOKIE_MAX_AGE}"
+        if self.secure_cookie:
+            cookie += "; Secure"
+        return cookie
+
     def do_GET(self):
         if not self._host_ok():
             return self._send(403, "forbidden", "text/plain")
@@ -1036,10 +1049,7 @@ class Handler(BaseHTTPRequestHandler):
             token = (parse_qs(u.query).get("t") or [""])[0]
             if token and self._token_ok(token):
                 # Swap the URL token for an HttpOnly cookie and drop it from the address bar.
-                cookie = f"{COOKIE}={token}; HttpOnly; SameSite=Strict; Path=/; Max-Age=86400"
-                if self.secure_cookie:
-                    cookie += "; Secure"
-                return self._redirect("/", cookie=cookie)
+                return self._redirect("/", cookie=self._session_cookie())
             return self._send(200, PAGE, "text/html; charset=utf-8")
         if u.path == "/app.css":
             return self._send(200, APP_CSS, "text/css; charset=utf-8")
@@ -1048,7 +1058,9 @@ class Handler(BaseHTTPRequestHandler):
         if u.path == "/api/state":
             if not self._authed():
                 return self._send(401, json.dumps({"error": "not authorised"}))
-            return self._send(200, json.dumps(self.mahoraga.state()))
+            # Renew the session on every poll so an open dashboard never times out.
+            return self._send(200, json.dumps(self.mahoraga.state()),
+                              cookie=self._session_cookie())
         if u.path == "/api/settings":
             if not self._authed():
                 return self._send(401, json.dumps({"error": "not authorised"}))
