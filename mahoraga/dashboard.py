@@ -7,17 +7,27 @@ It is a tiny, dependency-free web server (Python standard library only) that:
   * drives the `mahoraga` command line for every control action,
 so whatever it shows and does is exactly what the service itself reports and accepts.
 
-Security: it binds to localhost only. Opening the start URL (which carries a one-time token)
-sets an HttpOnly, SameSite=Strict session cookie and then redirects to a clean URL, so the
+Security: it binds to localhost only by default. Opening the start URL (which carries a one-time
+token) sets an HttpOnly, SameSite=Strict session cookie and then redirects to a clean URL, so the
 token never stays in the address bar, history or logs and is not re-sent on every poll. Every
-API request needs that cookie; requests whose Host header is not localhost are refused, to block
-DNS-rebinding. A strict Content-Security-Policy (no inline script or style) is sent on every
+API request needs that cookie; requests whose Host header is not an allowed host are refused, to
+block DNS-rebinding. A strict Content-Security-Policy (no inline script or style) is sent on every
 response. Because the controls (isolate, ban/unban, restore from the vault) are privileged, run
 the dashboard as the same user the service runs as - root/admin on a desktop.
 
+Expose it beyond localhost only deliberately: --host 0.0.0.0 makes it reachable on your network,
+and --public-url names the address it is reached at (so the Host guard accepts it and the start
+link is printed with it). Because it is a full control panel, put it behind a reverse proxy with
+HTTPS and pass that https:// URL as --public-url: the session cookie is then marked Secure and
+the token no longer crosses the network in clear text. The one-time token is always required.
+
 Run:
-    sudo python3 dashboard.py                         # uses the default config for this OS
+    sudo python3 dashboard.py                         # localhost only; default config for this OS
     sudo python3 dashboard.py --config /etc/mahoraga/config.yaml --port 8787
+    # behind an HTTPS reverse proxy that forwards to this local port:
+    sudo python3 dashboard.py --host 127.0.0.1 --public-url https://mahoraga.example.com
+    # or reachable directly on the LAN (no TLS - token travels in clear; prefer the proxy above):
+    sudo python3 dashboard.py --host 0.0.0.0 --public-url http://192.168.1.10:8787
 Then open the URL it prints (it includes the one-time token).
 """
 import argparse
@@ -952,6 +962,8 @@ class Handler(BaseHTTPRequestHandler):
     sys_version = ""   # don't disclose the Python version in the Server header
     token = ""
     mahoraga = None
+    allowed_hosts = {"127.0.0.1", "localhost", "::1", ""}
+    secure_cookie = False
 
     def log_message(self, *a):  # quiet
         pass
@@ -961,7 +973,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def _host_ok(self):
         host = (self.headers.get("Host") or "").split(":")[0]
-        return host in ("127.0.0.1", "localhost", "::1", "")
+        return host in self.allowed_hosts
 
     def _sec_headers(self):
         self.send_header("X-Content-Type-Options", "nosniff")
@@ -1025,6 +1037,8 @@ class Handler(BaseHTTPRequestHandler):
             if token and self._token_ok(token):
                 # Swap the URL token for an HttpOnly cookie and drop it from the address bar.
                 cookie = f"{COOKIE}={token}; HttpOnly; SameSite=Strict; Path=/; Max-Age=86400"
+                if self.secure_cookie:
+                    cookie += "; Secure"
                 return self._redirect("/", cookie=cookie)
             return self._send(200, PAGE, "text/html; charset=utf-8")
         if u.path == "/app.css":
@@ -1061,7 +1075,7 @@ class Handler(BaseHTTPRequestHandler):
         self.do_GET()
 
     def _who(self):
-        return "localhost:" + ((self.client_address or ["?"])[0] or "?")
+        return (self.client_address or ["?"])[0] or "?"
 
     def do_POST(self):
         if not self._host_ok():
@@ -1103,8 +1117,17 @@ class Handler(BaseHTTPRequestHandler):
 def main():
     ap = argparse.ArgumentParser(description="Mahoraga local control dashboard")
     ap.add_argument("--config", default=None, help="path to Mahoraga config.yaml (defaults to this OS's path)")
-    ap.add_argument("--host", default="127.0.0.1", help="bind address (keep this local)")
+    ap.add_argument("--host", default="127.0.0.1",
+                    help="bind address. 127.0.0.1 = localhost only (default). 0.0.0.0 accepts "
+                         "connections from your network or a reverse proxy (also pass --public-url).")
     ap.add_argument("--port", type=int, default=8787)
+    ap.add_argument("--public-url", default=None,
+                    help="external URL the dashboard is reached at, e.g. https://mahoraga.example.com "
+                         "(behind a reverse proxy) or http://192.168.1.10:8787. Its host is accepted by "
+                         "the anti-DNS-rebinding guard, the start link is printed with it, and an https:// "
+                         "URL marks the session cookie Secure.")
+    ap.add_argument("--allow-host", action="append", default=[], metavar="HOST",
+                    help="extra Host header to accept (repeatable); rarely needed if --public-url is set.")
     ap.add_argument("--token", default=None, help="use a fixed token instead of a random one")
     args = ap.parse_args()
 
@@ -1120,15 +1143,42 @@ def main():
     except OSError:
         pass
 
+    # Allowed Host headers (anti-DNS-rebinding). Localhost is always allowed; --public-url and
+    # --allow-host add the names the dashboard is reached at when it is exposed beyond localhost.
+    from urllib.parse import urlparse
+    allowed = {"127.0.0.1", "localhost", "::1", ""}
+    secure_cookie = False
+    public_url = (args.public_url or "").rstrip("/")
+    if public_url:
+        pu = urlparse(public_url if "://" in public_url else "http://" + public_url)
+        if pu.hostname:
+            allowed.add(pu.hostname)
+        secure_cookie = (pu.scheme == "https")
+    for h in args.allow_host:
+        h = (h or "").strip()
+        if h:
+            allowed.add(h)
+
     Handler.token = token
     Handler.mahoraga = mahoraga_cli
+    Handler.allowed_hosts = allowed
+    Handler.secure_cookie = secure_cookie
     httpd = ThreadingHTTPServer((args.host, args.port), Handler)
-    url = f"http://{args.host}:{args.port}/?t={token}"
+    base = public_url or f"http://{args.host}:{args.port}"
+    url = f"{base}/?t={token}"
+    exposed = args.host not in ("127.0.0.1", "localhost", "::1")
     print("Mahoraga control dashboard", flush=True)
     print(f"  config : {paths['config']}", flush=True)
+    print(f"  bind   : {args.host}:{args.port}" + ("  (localhost only)" if not exposed else "  (reachable off this machine)"), flush=True)
     print(f"  open   : {url}", flush=True)
-    print("  (localhost only; opening this once sets a session cookie, then the token leaves the URL. "
+    print("  (opening this once sets a session cookie, then the token leaves the URL. "
           f"Token saved owner-readable at {paths['state_dir']}/dashboard-token)", flush=True)
+    if exposed:
+        print("  WARNING: this is a FULL control panel (isolate, ban, restore, settings) reachable off this machine.", flush=True)
+        print("           Anyone who reaches it still needs the one-time token - keep the link above private.", flush=True)
+        if not secure_cookie:
+            print("           No HTTPS: the token and cookie travel the network in clear text. Prefer a reverse", flush=True)
+            print("           proxy with a TLS cert and pass its address as --public-url https://... instead.", flush=True)
     if os.name != "nt" and hasattr(os, "geteuid") and os.geteuid() != 0:
         print("  note   : not running as root - control actions (ban, isolate, restore) may be refused.", flush=True)
     try:

@@ -241,9 +241,9 @@ read-only copy of Mahoraga while you attack it from a second container. See
 
 ## Control dashboard
 
-A local web panel to watch Mahoraga and control it fully. It's dependency-free (Python
-standard library only), binds to **localhost only**, and reads Mahoraga's own state and
-drives the same `mahoraga` commands you'd type.
+A web panel to watch Mahoraga and control it fully. It's dependency-free (Python
+standard library only), binds to **localhost only by default**, and reads Mahoraga's own
+state and drives the same `mahoraga` commands you'd type.
 
 ```bash
 sudo python3 dashboard.py        # add --config <path> on non-default installs, --port <n> to change port
@@ -269,8 +269,34 @@ panel — from it you can:
 A top nav jumps to Overview · Events · Vault · Settings · Audit.
 
 Run it as the same user the service runs as (root/admin on a desktop), or privileged
-actions like ban and isolate will be refused. Keep the bind address `127.0.0.1`; the token
-is saved owner-readable at `<state>/dashboard-token`.
+actions like ban and isolate will be refused. The token is saved owner-readable at
+`<state>/dashboard-token`.
+
+### Reaching it from elsewhere (like Grafana/Prometheus)
+
+It starts on `127.0.0.1` so only this machine can reach it. To open it on your network or
+give it a web address, expose it **deliberately** — it's a full control panel, so treat it
+like any admin console:
+
+```bash
+# Recommended: keep it bound to localhost and put a reverse proxy (Caddy/nginx/Traefik)
+# with an HTTPS certificate in front, then tell the dashboard its public address:
+sudo python3 dashboard.py --host 127.0.0.1 --public-url https://mahoraga.example.com
+
+# Direct on the LAN, no TLS (token travels in clear text — prefer the proxy above):
+sudo python3 dashboard.py --host 0.0.0.0 --public-url http://192.168.1.10:8787
+```
+
+- `--host` sets the bind address (`127.0.0.1` local-only default; `0.0.0.0` = all interfaces).
+- `--public-url` is the address it's reached at. Its host is added to the anti-DNS-rebinding
+  allow-list, the start link is printed with it, and an `https://` value marks the session
+  cookie **Secure** so the token never crosses the network in clear text.
+- `--allow-host HOST` adds an extra accepted `Host` header (repeatable; rarely needed).
+
+The one-time token is **always** required, and requests with an unexpected `Host` header are
+still refused. When exposed, the dashboard prints a warning and (without HTTPS) tells you the
+token is travelling in clear text. Anyone who can reach the address still needs the token, so
+keep the printed link private and prefer the HTTPS reverse-proxy setup.
 
 ## Honest limits
 
