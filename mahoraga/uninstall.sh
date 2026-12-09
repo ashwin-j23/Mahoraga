@@ -14,10 +14,11 @@ if [[ "$(uname -s)" == "Darwin" ]]; then
     DATA=("/Library/Application Support/Mahoraga" /Library/Logs/Mahoraga /etc/mahoraga)
     HOMES=/Users
 else
+    systemctl disable --now mahoraga-dashboard 2>/dev/null || true
     systemctl disable --now mahoraga 2>/dev/null || true
     nft delete table inet mahoraga 2>/dev/null || true
     nft delete table inet mahoraga_isolate 2>/dev/null || true
-    rm -f /etc/systemd/system/mahoraga.service /etc/sysctl.d/90-mahoraga-inotify.conf
+    rm -f /etc/systemd/system/mahoraga.service /etc/systemd/system/mahoraga-dashboard.service /etc/sysctl.d/90-mahoraga-inotify.conf
     systemctl daemon-reload
     rm -rf /opt/mahoraga
     DATA=(/var/lib/mahoraga /var/log/mahoraga /etc/mahoraga)

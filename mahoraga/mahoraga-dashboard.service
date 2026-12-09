@@ -1,0 +1,24 @@
+[Unit]
+Description=Mahoraga control dashboard - local web panel (localhost:8787)
+Documentation=file:///opt/mahoraga/README.md
+# Start after the engine so the dashboard has live state to show.
+After=network-online.target mahoraga.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+# Localhost-only by default. To expose it, add --host 0.0.0.0 and
+# --public-url https://your.host here (see README), ideally behind a TLS
+# reverse proxy. To change the port, append --port <n>.
+ExecStart=/opt/mahoraga/venv/bin/python /opt/mahoraga/dashboard.py --config /etc/mahoraga/config.yaml
+Restart=always
+RestartSec=5
+# Creates/owns /var/lib/mahoraga, where the persistent login token lives.
+StateDirectory=mahoraga
+StateDirectoryMode=0750
+NoNewPrivileges=yes
+ProtectHome=no
+PrivateTmp=no
+
+[Install]
+WantedBy=multi-user.target

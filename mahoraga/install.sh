@@ -107,9 +107,16 @@ if [[ $OS == linux ]]; then
 
     say "Starting Mahoraga service"
     install -m 0644 "$SRC/mahoraga.service" /etc/systemd/system/mahoraga.service
+    if [[ -f "$PREFIX/dashboard.py" && -f "$SRC/mahoraga-dashboard.service" ]]; then
+        install -m 0644 "$SRC/mahoraga-dashboard.service" /etc/systemd/system/mahoraga-dashboard.service
+    fi
     systemctl daemon-reload
     systemctl enable --now mahoraga
     systemctl restart mahoraga
+    if [[ -f /etc/systemd/system/mahoraga-dashboard.service ]]; then
+        systemctl enable --now mahoraga-dashboard
+        systemctl restart mahoraga-dashboard
+    fi
 else
     PATH_ENV="/usr/bin:/bin:/usr/sbin:/sbin:/usr/local/bin"
     if [[ -n "${BREW_PREFIX:-}" && -x "$BREW_PREFIX/bin/freshclam" ]]; then

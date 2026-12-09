@@ -245,9 +245,28 @@ A web panel to watch Mahoraga and control it fully. It's dependency-free (Python
 standard library only), binds to **localhost only by default**, and reads Mahoraga's own
 state and drives the same `mahoraga` commands you'd type.
 
+On Linux the installer sets it up as a systemd service (`mahoraga-dashboard`) that starts
+on boot and restarts itself, so you never launch it by hand:
+
+```bash
+sudo systemctl status mahoraga-dashboard         # is it running?
+sudo cat /var/lib/mahoraga/dashboard-token       # the login token
+# then open:  http://127.0.0.1:8787/?t=<that-token>
+sudo systemctl restart mahoraga-dashboard        # after editing the unit
+sudo journalctl -u mahoraga-dashboard -e         # logs (incl. the full URL)
+```
+
+To change the port or expose it, edit `ExecStart` in
+`/etc/systemd/system/mahoraga-dashboard.service` (add `--port <n>`, or `--host`/
+`--public-url` as below), then `daemon-reload` and `restart`. You can also run it
+directly instead of via the service:
+
 ```bash
 sudo python3 dashboard.py        # add --config <path> on non-default installs, --port <n> to change port
 ```
+
+If you start a second copy on a port that's already in use, it won't crash — it tells you
+a dashboard is already running and prints the link to open it.
 
 Open the printed `http://127.0.0.1:8787/?t=…` URL **once**. Opening it sets an HttpOnly,
 SameSite=Strict session cookie and redirects to a clean `http://127.0.0.1:8787/`, so the
