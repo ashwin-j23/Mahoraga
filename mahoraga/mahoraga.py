@@ -544,6 +544,13 @@ def register_own_paths(*paths: str) -> None:
     for p in paths:
         if p:
             OWN_PATHS.add(npath(os.path.abspath(p)).rstrip("/"))
+    # Mahoraga's own service files, so the integrity guard never reports installing
+    # or updating Mahoraga as "something set itself to run automatically" (DEF-024).
+    if PLATFORM == "linux":
+        for unit in ("mahoraga.service", "mahoraga-dashboard.service"):
+            for base in ("/etc/systemd/system/", "/run/systemd/system/", "/usr/lib/systemd/system/"):
+                OWN_PATHS.add(base + unit)
+            OWN_PATHS.add(npath(os.path.expanduser("~/.config/systemd/user/" + unit)))
 
 
 def is_own_path(path: str) -> bool:
@@ -3334,6 +3341,30 @@ WIN_RUN_KEYS = [r"SOFTWARE\Microsoft\Windows\CurrentVersion\Run", r"SOFTWARE\Mic
 PERSISTENCE_WORDS = ("cron", "systemd", "autostart", "launchagents", "launchdaemons", "startup", "/tasks/", "startupitems",
                      "rc.local", "profile.d", ".bashrc", ".zshrc", ".profile", ".zprofile", "registry:", "wmi:", "ld.so",
                      "modules-load", "udev", "authorized_keys", "securityagentplugins", "bootsector:", "suid:")
+# Integrity snapshot keys that are NOT filesystem paths (so is_own_path must not be run on them).
+INTEGRITY_PSEUDO = ("bootsector:", "suid:", "registry:", "wmi:", "rootcert:", "config:")
+
+
+def stable_disk_id(dev: str) -> str:
+    """A name for a disk that stays put when /dev/sdX is reassigned (e.g. a USB is replugged):
+    its /dev/disk/by-id serial where available, else the kernel device name. Prevents a boot
+    sector from looking 'new' just because the kernel gave the disk a different /dev/sdX (DEF-025)."""
+    try:
+        want = os.path.realpath(dev)
+        best = None
+        for name in sorted(os.listdir("/dev/disk/by-id")):
+            if "-part" in name:   # skip partitions, we hash the whole-disk device
+                continue
+            if os.path.realpath(os.path.join("/dev/disk/by-id", name)) != want:
+                continue
+            if name.startswith(("wwn-", "nvme-eui", "nvme-", "ata-", "scsi-", "usb-")):
+                return name
+            best = best or name
+        if best:
+            return best
+    except OSError:
+        pass
+    return dev
 
 
 def registry_snapshot() -> dict:
@@ -3434,7 +3465,8 @@ def boot_sector_items() -> dict:
         except OSError:
             continue
         if len(data) >= 512:
-            items[f"bootsector:{dev}"] = {"h": hashlib.sha256(data).hexdigest(), "sev": "critical"}
+            name = stable_disk_id(dev) if PLATFORM == "linux" else dev
+            items[f"bootsector:{name}"] = {"h": hashlib.sha256(data).hexdigest(), "sev": "critical"}
     return items
 
 
@@ -3610,6 +3642,20 @@ class IntegrityGuard:
                     elif old["h"] != item["h"]:
                         what = "Changed"
                     else:
+                        continue
+                    # Never alarm on Mahoraga's own files (e.g. its systemd units) - self-protection.
+                    # Pseudo keys (bootsector:, suid:, ...) are not filesystem paths, so skip the check.
+                    if not path.startswith(INTEGRITY_PSEUDO) and is_own_path(path):
+                        changed = True
+                        continue
+                    # A boot sector seen for the first time (a disk just attached) is a baseline to
+                    # record, not a bootkit. Only a CHANGE on a disk we already know is critical (DEF-025).
+                    if what == "New" and path.startswith("bootsector:"):
+                        changed = True
+                        self.g.alerter.alert("info", "integrity", f"Boot sector baseline recorded: {path}",
+                                             "First time this disk's boot sector was seen - saved as the baseline. "
+                                             "You'll be warned only if it changes later.",
+                                             key=f"integ-base|{path}", dedupe=0)
                         continue
                     changed = True
                     self.report(what, path, item)
@@ -6076,8 +6122,10 @@ class Guardian:
             "components": {name: t.is_alive() for name, t in self.threads.items()},
             "watched_paths": self.file_guard.watched,
             "decoys": len(self.canary_guard.canaries),
-            "engines": [e[0] for e in self.scanner._engines(recursive=False)],
-            "stats": dict(self.stats), "alerts": dict(self.alerter.counts),
+            "engines": list(dict.fromkeys(e[0] for e in self.scanner._engines(recursive=False))),
+            "stats": dict(self.stats),
+            # Counters ordered most-severe first, so the dashboard never shows info before critical (DEF-029).
+            "alerts": {s: self.alerter.counts[s] for s in reversed(SEVERITIES) if s in self.alerter.counts},
             "ai": {"enabled": self.ai.enabled, "trained": self.ai.trained,
                    "learning_progress": round(self.ai.progress() * 100, 1),
                    "samples": len(self.ai.samples), "known_programs": len(self.ai.meta["known_exes"])},
@@ -6393,7 +6441,7 @@ def main(argv=None) -> int:
                           **{k: cfg[k] for k in ("state_dir", "log_dir", "run_dir")},
                           "watch": expand(cfg["files"]["watch"]), "psutil": psutil is not None,
                           "ml_library_installed": HAVE_ML, "ai_model_enabled": bool(cfg["ai"]["enabled"]),
-                          "engines": [e[0] for e in Scanner(cfg)._engines(False)], "firewall": Firewall(cfg).kind,
+                          "engines": list(dict.fromkeys(e[0] for e in Scanner(cfg)._engines(False))), "firewall": Firewall(cfg).kind,
                           "sandbox": sandbox_command(["python"])[0]}, indent=2))
         return 0
     if args.cmd == "scan":

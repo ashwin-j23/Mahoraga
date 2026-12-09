@@ -816,7 +816,7 @@ function humanize(text){
   return t.replace(/[ \t]{2,}/g,' ').replace(/ +\n/g,'\n').trim();
 }
 const DVERB = {stopped:'Stopped a program', 'left running':'Allowed a program to keep running',
-  banned:'Blocked an address', unbanned:'Unblocked an address', responded:'Responded to an attack',
+  banned:'Blocked an address', unbanned:'Unblocked an address', responded:'Responded to a detected threat',
   quarantined:'Moved a file to the vault', isolated:'Isolated this computer', studied:'Studied a sample'};
 const LABELS = {ml_library_installed:'AI library installed', ai_model_enabled:'AI model enabled',
   admin:'Running as administrator', psutil:'Process monitoring', config:'Config file',
