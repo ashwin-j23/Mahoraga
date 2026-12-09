@@ -31,6 +31,7 @@ Run:
 Then open the URL it prints (it includes the one-time token).
 """
 import argparse
+import errno
 import json
 import os
 import re
@@ -1190,10 +1191,22 @@ def main():
     Handler.mahoraga = mahoraga_cli
     Handler.allowed_hosts = allowed
     Handler.secure_cookie = secure_cookie
-    httpd = ThreadingHTTPServer((args.host, args.port), Handler)
     base = public_url or f"http://{args.host}:{args.port}"
     url = f"{base}/?t={token}"
     exposed = args.host not in ("127.0.0.1", "localhost", "::1")
+    try:
+        httpd = ThreadingHTTPServer((args.host, args.port), Handler)
+    except OSError as exc:
+        if exc.errno == errno.EADDRINUSE:
+            print(f"Port {args.port} is already in use.", flush=True)
+            print("A Mahoraga dashboard is probably already running - you don't need a second one.", flush=True)
+            print(f"Just open it (same saved token, so this link keeps working):\n  {url}", flush=True)
+            print("\nIf you want to stop the one that's running, find and stop it with:", flush=True)
+            print(f"  sudo ss -ltnp 'sport = :{args.port}'        # shows its PID", flush=True)
+            print(f"  sudo fuser -k {args.port}/tcp               # or stop it, then relaunch", flush=True)
+            print(f"Or run this one on a different port:  --port {args.port + 1}", flush=True)
+            return 1
+        raise
     print("Mahoraga control dashboard", flush=True)
     print(f"  config : {paths['config']}", flush=True)
     print(f"  bind   : {args.host}:{args.port}" + ("  (localhost only)" if not exposed else "  (reachable off this machine)"), flush=True)
@@ -1215,4 +1228,4 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())
