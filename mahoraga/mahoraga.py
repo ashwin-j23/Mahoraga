@@ -281,6 +281,9 @@ DEFAULTS: dict = {
     "response": {
         "quarantine_malicious": True,
         "quarantine_suspicious": False,
+        "kill_processes": False,      # isolate-only by default: quarantine files + block IPs, but
+                                      # NEVER force-kill a process by itself. You verify an alert
+                                      # and stop the program yourself. Set true to let it kill.
         "analyse_samples": True,      # study captured malware in the sandbox lab and learn from it
         "keep_samples_days": 14,      # then destroy the sample permanently (0 = right after study)
         "retro_hunt": True,           # after learning, search for other copies/variants
@@ -2514,9 +2517,12 @@ class ProcessGuard:
                         if os.path.isfile(full) and (in_temp(full) or in_user_dir(full)) \
                                 and not is_system_path(full) and not is_own_path(full):
                             paths.add(os.path.abspath(full))
-                proc.kill()
-                action, killed = "process killed", True
-                self.g.stats["processes_killed"] += 1
+                if self.g.may_kill:
+                    proc.kill()
+                    action, killed = "process killed", True
+                    self.g.stats["processes_killed"] += 1
+                else:
+                    action = "left running (isolate-only: verify this alert, then stop it yourself)"
             except psutil.NoSuchProcess:
                 action = "process already gone"
             except psutil.AccessDenied:
@@ -2952,9 +2958,12 @@ class CanaryGuard:
                             full = arg if os.path.isabs(arg) else os.path.join(cwd, arg)
                             if os.path.isfile(full) and not is_system_path(full) and not full.endswith(CANARY_NAME):
                                 paths.add(os.path.abspath(full))
-                    proc.kill()
-                    self.g.stats["processes_killed"] += 1
-                    actions.append(f"KILLED {proc.name()} (pid {proc.pid}, {why})")
+                    if self.g.may_kill:
+                        proc.kill()
+                        self.g.stats["processes_killed"] += 1
+                        actions.append(f"KILLED {proc.name()} (pid {proc.pid}, {why})")
+                    else:
+                        actions.append(f"SUSPECT {proc.name()} (pid {proc.pid}, {why}) - left running (isolate-only; stop it yourself)")
                 else:
                     actions.append(f"suspect {proc.name()} (pid {proc.pid}, {why})")
         self.g.alerter.alert("critical", "ransomware", "RANSOMWARE ALERT: decoy files were modified",
@@ -3004,7 +3013,7 @@ class NetworkGuard:
         feed, spec = hit
         exe = self.exe_of(pid)
         action, killed = "alert only", False
-        if self.g.auto and spec.get("block") and pid and exe != "?" and not is_system_path(exe) \
+        if self.g.may_kill and spec.get("block") and pid and exe != "?" and not is_system_path(exe) \
                 and (in_temp(exe) or in_user_dir(exe) or not self.g.ai.is_known(exe)):
             with contextlib.suppress(psutil.Error):
                 psutil.Process(pid).kill()
@@ -5093,8 +5102,11 @@ class ResponseEngine:
                         if os.path.isfile(full) and (in_temp(full) or in_user_dir(full)) \
                                 and not is_system_path(full) and not is_own_path(full):
                             paths.add(os.path.abspath(full))
-                v.kill()
-                steps.append(f"killed {v.name()} (pid {v.pid})")
+                if self.g.may_kill:
+                    v.kill()
+                    steps.append(f"killed {v.name()} (pid {v.pid})")
+                else:
+                    steps.append(f"left {v.name()} (pid {v.pid}) running (isolate-only; verify and stop it)")
             except psutil.Error:
                 continue
         return steps, paths, ips
@@ -5921,6 +5933,13 @@ class Guardian:
     def auto(self) -> bool:
         return self.cfg["mode"] == "auto"
 
+    @property
+    def may_kill(self) -> bool:
+        """Whether Mahoraga may force-kill a process on its own. Off by default (isolate-only):
+        it still quarantines files and blocks IPs, but leaves processes running for you to verify
+        and stop. Enable with response.kill_processes = true."""
+        return self.auto and bool(self.cfg["response"].get("kill_processes", False))
+
     def kill_by_exe(self, path: str) -> int:
         if psutil is None:
             return 0
@@ -5956,7 +5975,7 @@ class Guardian:
         should_quarantine = (verdict["verdict"] == "malicious" and resp["quarantine_malicious"]) or \
                             (verdict["verdict"] == "suspicious" and resp["quarantine_suspicious"])
         if self.auto and should_quarantine:
-            killed = self.kill_by_exe(verdict["path"])
+            killed = self.kill_by_exe(verdict["path"]) if self.may_kill else 0
             try:
                 qid = self.quarantine.add(verdict["path"], verdict["reasons"], verdict["sha256"])
                 action = f"moved to the vault ({qid}), original wiped" + (f", killed {killed} running copy(ies)" if killed else "")

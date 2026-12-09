@@ -99,6 +99,9 @@ scheduled_scan:
 response:
   quarantine_malicious: true
   quarantine_suspicious: false
+  kill_processes: false        # isolate-only (default): quarantine files + block IPs, but never
+                               # force-kill a process by itself - you verify the alert and stop it.
+                               # Set true to let Mahoraga kill high-confidence threats automatically.
   process_threshold: 12        # evidence score at which the AI stops a program by itself
   ip_threshold: 12             # ... and blocks an attacker address
   isolate_on: [ransomware]     # add many-criticals to also isolate after 3+ critical incidents in 10 min
