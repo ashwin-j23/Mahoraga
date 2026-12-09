@@ -956,10 +956,12 @@ load(); setInterval(load, 3000);
 # ----------------------------------------------------------------------------------------
 COOKIE = "mh_token"
 # Idle lifetime of the login cookie. It is refreshed on every /api/state poll (see
-# _session_cookie), so a dashboard left open never expires - this is only how long a
-# CLOSED tab stays signed in. The one-time token is the real secret; rotate it with
-# --new-token to invalidate every open session at once.
-COOKIE_MAX_AGE = 60 * 60 * 24 * 30  # 30 days
+# _session_cookie), so a dashboard left open never expires. This value is only how long
+# a CLOSED tab stays signed in: set to 400 days, the maximum a browser will keep a
+# persistent cookie (Chrome/HTTP spec cap) - sending more has no effect, so this is as
+# close to permanent as a browser allows. The one-time token is the real secret; rotate
+# it with --new-token to invalidate every open session at once.
+COOKIE_MAX_AGE = 60 * 60 * 24 * 400  # 400 days (browser maximum)
 
 
 class Handler(BaseHTTPRequestHandler):
