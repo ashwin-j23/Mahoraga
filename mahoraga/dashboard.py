@@ -1064,11 +1064,16 @@ class Handler(BaseHTTPRequestHandler):
                          "default-src 'none'; script-src 'self'; style-src 'self'; "
                          "connect-src 'self'; img-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'")
 
-    def _send(self, code, body, ctype="application/json", cookie=None):
+    def _send(self, code, body, ctype="application/json", cookie=None, no_cache=False):
         data = body.encode() if isinstance(body, str) else body
         self.send_response(code)
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(data)))
+        if no_cache:
+            # The page and its CSS/JS are inlined in this file, so a new version takes
+            # effect the moment the service restarts - tell the browser never to reuse a
+            # stale copy, otherwise a redesign appears to "do nothing" until a hard refresh.
+            self.send_header("Cache-Control", "no-store, must-revalidate")
         if cookie:
             self.send_header("Set-Cookie", cookie)
         self._sec_headers()
@@ -1126,11 +1131,11 @@ class Handler(BaseHTTPRequestHandler):
             if token and self._token_ok(token):
                 # Swap the URL token for an HttpOnly cookie and drop it from the address bar.
                 return self._redirect("/", cookie=self._session_cookie())
-            return self._send(200, PAGE, "text/html; charset=utf-8")
+            return self._send(200, PAGE, "text/html; charset=utf-8", no_cache=True)
         if u.path == "/app.css":
-            return self._send(200, APP_CSS, "text/css; charset=utf-8")
+            return self._send(200, APP_CSS, "text/css; charset=utf-8", no_cache=True)
         if u.path == "/app.js":
-            return self._send(200, APP_JS, "application/javascript; charset=utf-8")
+            return self._send(200, APP_JS, "application/javascript; charset=utf-8", no_cache=True)
         if u.path == "/api/state":
             if not self._authed():
                 return self._send(401, json.dumps({"error": "not authorised"}))
