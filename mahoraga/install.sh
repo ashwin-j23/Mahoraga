@@ -69,6 +69,8 @@ PY=python3; [[ $OS == macos ]] && PY=/usr/bin/python3
 
 say "Installing Mahoraga"
 install -m 0755 "$SRC/mahoraga.py" "$PREFIX/mahoraga.py"
+install -m 0755 "$SRC/dashboard.py" "$PREFIX/dashboard.py" 2>/dev/null || true
+install -m 0755 "$SRC/selftest.py" "$PREFIX/selftest.py" 2>/dev/null || true
 install -m 0644 "$SRC/README.md" "$PREFIX/README.md" 2>/dev/null || true
 if [[ -f /etc/mahoraga/config.yaml ]]; then
     echo "Keeping your existing /etc/mahoraga/config.yaml"
@@ -82,6 +84,10 @@ fi
 install -d /usr/local/bin
 printf '#!/bin/sh\nexec "%s" "%s" "$@"\n' "$VENV_PY" "$PREFIX/mahoraga.py" > /usr/local/bin/mahoraga
 chmod 0755 /usr/local/bin/mahoraga
+if [[ -f "$PREFIX/dashboard.py" ]]; then   # web control panel launcher (localhost by default; see --public-url)
+    printf '#!/bin/sh\nexec "%s" "%s" "$@"\n' "$VENV_PY" "$PREFIX/dashboard.py" > /usr/local/bin/mahoraga-dashboard
+    chmod 0755 /usr/local/bin/mahoraga-dashboard
+fi
 
 # ------------------------------------------------------------------ ClamAV + service
 if [[ $OS == linux ]]; then

@@ -23,7 +23,7 @@ else
     DATA=(/var/lib/mahoraga /var/log/mahoraga /etc/mahoraga)
     HOMES=/home
 fi
-rm -f /usr/local/bin/mahoraga
+rm -f /usr/local/bin/mahoraga /usr/local/bin/mahoraga-dashboard
 # remove ransomware decoy files
 find "$HOMES" -maxdepth 3 -name '!mahoraga-canary-do-not-touch.docx' -type f -print -delete 2>/dev/null || true
 
