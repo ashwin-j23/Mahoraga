@@ -19,8 +19,11 @@ emits events onto the shared normalized bus.
 > — we supplement it (eBPF, audit) rather than assume it sees every operation.
 > Reference: Linux `fanotify` documentation (kernel.org).
 
-**Prototype note:** today's Python prototype uses userspace watching and `psutil`-style process
-inspection, **not** fanotify/eBPF enforcement. Porting to fanotify+eBPF is Phase 4.
+**Status:** the Rust `mahoraga-agent` crate now ships portable, std-only Linux collectors —
+new processes and established TCP connections from `/proc`, plus directory polling for file
+changes — behind the `Source` trait, running observation-only (ADR-005). fanotify + eBPF become a
+native backend behind that same trait in Phase 4. (The Python prototype uses similar userspace
+watching and `psutil`-style inspection.)
 
 ## Windows engine
 

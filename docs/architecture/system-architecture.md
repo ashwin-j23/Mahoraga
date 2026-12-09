@@ -82,8 +82,10 @@ permissions and limits, so each gets a native agent that normalizes events onto 
 `mahoraga-network`, `mahoraga-quarantine`, `mahoraga-ai`, `mahoraga-api`, `mahoraga-dashboard`,
 `mahoraga-updater`.
 
-> These crates are **planned**, not created. Per our rules we do not scaffold empty modules; each
-> crate is added when its phase starts and its acceptance tests are defined.
+> Built so far: `mahoraga-core` (deterministic detection + policy engine) and `mahoraga-agent`
+> (portable Linux telemetry collectors behind a `Source` trait, feeding the engine,
+> observation-only). The remaining crates are **planned**, not created — per our rules we do not
+> scaffold empty modules; each is added when its phase starts and its acceptance tests are defined.
 
 ## 6. Adaptive defense (controlled, not self-rewriting)
 

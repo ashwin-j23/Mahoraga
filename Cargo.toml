@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/mahoraga-core"]
+members = ["crates/mahoraga-core", "crates/mahoraga-agent"]
 
 # MAHORAGA Rust workspace. Phase 2 begins here with a single real crate (mahoraga-core).
 # We add crates when their phase starts and acceptance tests are defined — never empty stubs.

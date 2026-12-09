@@ -1,0 +1,12 @@
+[package]
+name = "mahoraga-agent"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+description = "MAHORAGA endpoint agent: OS telemetry collectors feeding the core engine"
+
+# Portable, std-only collectors (Linux /proc + directory polling). No root, no kernel deps,
+# so it builds and tests anywhere. Native backends (fanotify/eBPF, ETW/Minifilter, Endpoint
+# Security) plug in behind the same `Source` trait in later, platform-specific crates (ADR-002).
+[dependencies]
+mahoraga-core = { path = "../mahoraga-core" }
