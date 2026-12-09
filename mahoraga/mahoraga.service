@@ -1,0 +1,23 @@
+[Unit]
+Description=Mahoraga Guardian - real-time AI-assisted host protection
+Documentation=file:///opt/mahoraga/README.md
+After=network-online.target clamav-daemon.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/opt/mahoraga/venv/bin/python /opt/mahoraga/mahoraga.py --config /etc/mahoraga/config.yaml run
+Restart=always
+RestartSec=5
+RuntimeDirectory=mahoraga
+RuntimeDirectoryPreserve=yes
+Nice=5
+IOSchedulingClass=best-effort
+IOSchedulingPriority=6
+OOMScoreAdjust=-500
+NoNewPrivileges=yes
+ProtectHome=no
+PrivateTmp=no
+
+[Install]
+WantedBy=multi-user.target

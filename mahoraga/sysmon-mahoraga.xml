@@ -1,0 +1,51 @@
+<!--
+  Minimal Microsoft Sysmon configuration for Mahoraga Guardian.
+  Logs ONLY what Mahoraga needs to see attacks that hide inside other programs:
+    8  CreateRemoteThread  - code injection
+    10 ProcessAccess       - anything opening lsass.exe (password dumping)
+    25 ProcessTampering    - process hollowing / herpaderping
+    7  ImageLoad           - DLLs loaded from Temp / Downloads / Public (side-loading, hijacking)
+    19-21 WmiEvent         - WMI persistence
+  Everything else is switched off so the event log stays small.
+-->
+<Sysmon schemaversion="4.90">
+  <HashAlgorithms>SHA256</HashAlgorithms>
+  <EventFiltering>
+    <RuleGroup name="off" groupRelation="or">
+      <ProcessCreate onmatch="include"/>
+      <FileCreateTime onmatch="include"/>
+      <NetworkConnect onmatch="include"/>
+      <ProcessTerminate onmatch="include"/>
+      <DriverLoad onmatch="include"/>
+      <RawAccessRead onmatch="include"/>
+      <FileCreate onmatch="include"/>
+      <RegistryEvent onmatch="include"/>
+      <FileCreateStreamHash onmatch="include"/>
+      <PipeEvent onmatch="include"/>
+      <DnsQuery onmatch="include"/>
+      <FileDelete onmatch="include"/>
+    </RuleGroup>
+    <RuleGroup name="injection" groupRelation="or">
+      <CreateRemoteThread onmatch="exclude">
+        <SourceImage condition="is">C:\Windows\System32\csrss.exe</SourceImage>
+        <SourceImage condition="is">C:\Windows\System32\wininit.exe</SourceImage>
+      </CreateRemoteThread>
+    </RuleGroup>
+    <RuleGroup name="lsass" groupRelation="or">
+      <ProcessAccess onmatch="include">
+        <TargetImage condition="end with">\lsass.exe</TargetImage>
+      </ProcessAccess>
+    </RuleGroup>
+    <RuleGroup name="tampering" groupRelation="or">
+      <ProcessTampering onmatch="exclude"/>
+    </RuleGroup>
+    <RuleGroup name="dll-from-user-folders" groupRelation="or">
+      <ImageLoad onmatch="include">
+        <ImageLoaded condition="contains any">\AppData\Local\Temp\;\Downloads\;\Users\Public\;\Windows\Temp\</ImageLoaded>
+      </ImageLoad>
+    </RuleGroup>
+    <RuleGroup name="wmi" groupRelation="or">
+      <WmiEvent onmatch="exclude"/>
+    </RuleGroup>
+  </EventFiltering>
+</Sysmon>

@@ -1,0 +1,130 @@
+# Mahoraga Guardian configuration - the same file works on Linux, Windows, macOS and Android.
+#   Linux/macOS: /etc/mahoraga/config.yaml      Windows: C:\ProgramData\Mahoraga\config.yaml
+#   Android (Termux): ~/.mahoraga/config.yaml
+# Restart Mahoraga after editing (see README). Anything left out uses the right default
+# for the system it runs on (watched folders, startup locations, firewall, etc.).
+
+# auto  = quarantine confirmed malware, kill attacks/ransomware, ban brute-forcers
+# alert = only notify you, never take action
+mode: auto
+
+# ---------------------------------------------------------------- alerts
+alerts:
+  # Alerts at or above this level are pushed to you: info | low | medium | high | critical
+  push_min_severity: high
+  dedupe_seconds: 600
+
+  # PHONE ALERTS (recommended): install the free "ntfy" app, subscribe to a long random
+  # topic name, and put the same topic here - use the SAME topic on every machine.
+  ntfy_url: ""                 # e.g. https://ntfy.sh/aj-mahoraga-7f3k9q2x
+  ntfy_token: ""
+
+  # DISCORD: Server Settings -> Integrations -> Webhooks -> New Webhook -> Copy URL.
+  # Alerts arrive as colour-coded embeds (red=critical, orange=high, ...).
+  discord_webhook: ""          # e.g. https://discord.com/api/webhooks/123.../abc...
+
+  # SLACK / MATTERMOST / GOOGLE CHAT / your own endpoint: paste an incoming-webhook URL.
+  # Mahoraga POSTs {"text": "...", "event": {...}} - the apps above show the "text".
+  webhook_url: ""              # e.g. https://hooks.slack.com/services/T000/B000/XXXX
+
+  telegram_bot_token: ""
+  telegram_chat_id: ""
+
+  # Desktop pop-ups (Linux/macOS: your username; Windows/Android need nothing)
+  desktop_user: ""
+
+# ---------------------------------------------------------------- real-time file protection
+files:
+  enabled: true
+  max_file_mb: 100
+  use_clamav: true
+  use_defender: true           # Windows: also ask Microsoft Defender
+  # Watched folders default per OS (Downloads, Desktop, temp folders, startup folders,
+  # web roots...). To replace them, uncomment and list your own (globs allowed):
+  # watch:
+  #   - /home/*/Downloads
+  #   - C:\Users\*\Downloads
+
+# ---------------------------------------------------------------- processes + AI
+processes:
+  enabled: true
+  kill_miners: true
+  kill_reverse_shells: true
+  kill_attack_commands: true   # macro->shell, PowerShell download-and-run, Defender tampering, backup deletion...
+  kill_deleted_temp_binaries: true
+  ignore_exes: []              # full paths of programs to never flag
+
+ai:
+  enabled: true
+  learning_hours: 24           # learns your normal use first, then starts judging
+  strong_anomaly_score: -0.12  # lower = fewer AI alerts
+  retrain_days: 7
+
+# ---------------------------------------------------------------- ransomware decoys
+canary:
+  enabled: true                # hidden decoy files in Documents / Desktop / Pictures
+
+# ---------------------------------------------------------------- network
+network:
+  enabled: true
+  suspicious_ports: [4444, 5555, 1337, 31337, 6666, 6667, 3333, 14444, 45700]
+
+# ---------------------------------------------------------------- remote login protection
+# SSH on Linux/macOS, Remote Desktop / file-sharing / OpenSSH logons on Windows
+login:
+  enabled: true
+  max_retries: 5
+  find_time_seconds: 600
+  ban_seconds: 3600            # doubles for repeat offenders ...
+  max_ban_seconds: 604800      # ... up to 7 days
+  trusted_networks:            # never banned, so you can't lock yourself out
+    - 127.0.0.0/8
+    - ::1/128
+    - 10.0.0.0/8
+    - 172.16.0.0/12
+    - 192.168.0.0/16
+    - fe80::/10
+
+# ---------------------------------------------------------------- system integrity
+integrity:
+  enabled: true
+  interval_seconds: 60
+
+# ---------------------------------------------------------------- nightly full scan
+scheduled_scan:
+  enabled: true
+  hour: 3
+
+# ---------------------------------------------------------------- the AI brain + malware lab
+response:
+  quarantine_malicious: true
+  quarantine_suspicious: false
+  process_threshold: 12        # evidence score at which the AI stops a program by itself
+  ip_threshold: 12             # ... and blocks an attacker address
+  isolate_on: [ransomware]     # add many-criticals to also isolate after 3+ critical incidents in 10 min
+  isolate_minutes: 60          # undo early: mahoraga isolate off
+  analyse_samples: true        # study captured malware in a sandbox and write new protection from it
+  keep_samples_days: 14        # then destroy the sample permanently (0 = right after study)
+  retro_hunt: true             # after learning, search for other copies / variants
+
+# ---------------------------------------------------------------- extra layers
+intel:
+  enabled: true                # botnet / criminal networks blocked both ways + fresh malware hashes
+  update_hours: 12
+web:
+  enabled: true                # reads nginx/Apache/Caddy/IIS logs if a web server is installed
+  # logs: [/var/log/nginx/*access*.log]
+netwatch:
+  enabled: true                # ARP spoofing, DNS hijack, evil-twin Wi-Fi, SYN flood, port scans
+devices:
+  enabled: true                # new keyboards (BadUSB) + automatic scan of USB drives
+posture:
+  enabled: true                # daily security-settings audit
+supply_chain:
+  enabled: true                # daily check of pip/npm packages for malicious / vulnerable versions
+spy:
+  enabled: true                # spy devices: hidden cameras on your network, trackers, camera/mic snooping, spy USB
+  auto_block_cameras: false    # true = automatically cut unknown cameras off from this computer
+  trackers: auto               # Bluetooth trackers following you (auto = laptops only)
+  kill_sneaky_av: true         # kill hidden programs that use your camera/microphone
+  block_badusb: true           # switch off BadUSB boards and keyboard+storage/network USB combos

@@ -1,0 +1,1141 @@
+#!/usr/bin/env python3
+"""
+Mahoraga control dashboard - a local web panel to watch and fully control the Mahoraga service.
+
+It is a tiny, dependency-free web server (Python standard library only) that:
+  * reads Mahoraga's own state  (status.json, events.jsonl, decisions.jsonl) and
+  * drives the `mahoraga` command line for every control action,
+so whatever it shows and does is exactly what the service itself reports and accepts.
+
+Security: it binds to localhost only. Opening the start URL (which carries a one-time token)
+sets an HttpOnly, SameSite=Strict session cookie and then redirects to a clean URL, so the
+token never stays in the address bar, history or logs and is not re-sent on every poll. Every
+API request needs that cookie; requests whose Host header is not localhost are refused, to block
+DNS-rebinding. A strict Content-Security-Policy (no inline script or style) is sent on every
+response. Because the controls (isolate, ban/unban, restore from the vault) are privileged, run
+the dashboard as the same user the service runs as - root/admin on a desktop.
+
+Run:
+    sudo python3 dashboard.py                         # uses the default config for this OS
+    sudo python3 dashboard.py --config /etc/mahoraga/config.yaml --port 8787
+Then open the URL it prints (it includes the one-time token).
+"""
+import argparse
+import json
+import os
+import re
+import secrets
+import stat
+import subprocess
+import sys
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+MAHORAGA_PY = os.path.join(HERE, "mahoraga.py")
+
+# ----------------------------------------------------------------------------------------
+# Talking to Mahoraga: read its state files, and run its CLI for actions
+# ----------------------------------------------------------------------------------------
+
+
+def load_paths(config_path):
+    """Import mahoraga just enough to resolve its per-OS state/log/run directories and mode."""
+    sys.argv = ["mahoraga-dashboard"]
+    sys.path.insert(0, HERE)
+    import mahoraga  # noqa: E402
+    cfg = mahoraga.load_config(config_path)
+    return {
+        "config": config_path or mahoraga.platform_paths()["config"],
+        "state_dir": cfg["state_dir"], "log_dir": cfg["log_dir"], "run_dir": cfg["run_dir"],
+        "mode": cfg.get("mode", "?"),
+    }
+
+
+def read_json(path, default=None):
+    try:
+        with open(path, encoding="utf-8") as fh:
+            return json.load(fh)
+    except (OSError, ValueError):
+        return default
+
+
+def tail_jsonl(path, limit=200):
+    try:
+        with open(path, encoding="utf-8", errors="replace") as fh:
+            lines = fh.readlines()[-limit:]
+    except OSError:
+        return []
+    out = []
+    for line in lines:
+        line = line.strip()
+        if line:
+            try:
+                out.append(json.loads(line))
+            except ValueError:
+                pass
+    out.reverse()
+    return out
+
+
+class Mahoraga:
+    """Runs the `mahoraga` CLI with the chosen config; prefers an installed `mahoraga`, else mahoraga.py."""
+    def __init__(self, config_path, paths):
+        self.config = config_path
+        self.paths = paths
+        from shutil import which
+        self.base = [which("mahoraga")] if which("mahoraga") else [sys.executable, MAHORAGA_PY]
+
+    def run(self, args, timeout=120):
+        cmd = list(self.base)
+        if self.config:
+            cmd += ["--config", self.config]
+        cmd += args
+        try:
+            res = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+            # `scan` exits 1 when it FINDS something - that's a successful scan, not an error.
+            ok = res.returncode == 0 or (args[:1] == ["scan"] and res.returncode == 1)
+            return {"ok": ok, "code": res.returncode,
+                    "out": (res.stdout or "") + (("\n" + res.stderr) if res.stderr else "")}
+        except subprocess.TimeoutExpired:
+            return {"ok": False, "code": -1, "out": "timed out"}
+        except Exception as exc:  # noqa: BLE001
+            return {"ok": False, "code": -1, "out": f"could not run mahoraga: {exc}"}
+
+    def text(self, args, timeout=60):
+        return self.run(args, timeout).get("out", "").strip()
+
+    def state(self):
+        p = self.paths
+        status_file = os.path.join(p["run_dir"], "status.json")
+        status = read_json(status_file)
+        try:
+            status_age = round(time.time() - os.path.getmtime(status_file), 1)
+        except OSError:
+            status_age = None
+        return {
+            "running": bool(status),
+            "served_at": time.strftime("%H:%M:%S"),
+            "status_age": status_age,
+            "status": status or {},
+            "config_mode": p["mode"],
+            "events": tail_jsonl(os.path.join(p["log_dir"], "events.jsonl"), 200),
+            "decisions": tail_jsonl(os.path.join(p["log_dir"], "decisions.jsonl"), 60),
+            "bans": self.text(["bans", "list"]),
+            "quarantine": self.text(["quarantine", "list"]),
+            "learned": self.text(["learned"]),
+            "isolation": self.text(["isolate", "status"]),
+            "intel": self.text(["intel", "status"]),
+            "spy_devices": self.text(["spy", "devices"]),
+            "platform": self.text(["platform"]),
+        }
+
+
+# Every control action maps to a fixed CLI argument list. Inputs are validated before use,
+# and nothing is ever passed through a shell.
+IP_RX = re.compile(r"^[0-9a-fA-F:.]{3,45}$")
+ID_RX = re.compile(r"^[0-9A-Za-z][0-9A-Za-z._-]{0,120}$")  # vault ids only: no path separators
+MAC_RX = re.compile(r"^[0-9a-fA-F]{2}([:-][0-9a-fA-F]{2}){5}$")
+NAME_RX = re.compile(r"^[0-9A-Za-z._:\\/+ @-]{1,200}$")
+
+
+def build_action(action, args):
+    a = args or {}
+
+    def ip():
+        v = (a.get("ip") or "").strip()
+        if not IP_RX.match(v):
+            raise ValueError("invalid IP address")
+        return v
+
+    def vid():
+        v = (a.get("id") or "").strip()
+        if not ID_RX.match(v):
+            raise ValueError("invalid id")
+        return v
+
+    def path():
+        v = (a.get("path") or "").strip()
+        if not v or not os.path.exists(v):
+            raise ValueError("path does not exist")
+        return v
+
+    def mac():
+        v = (a.get("mac") or "").strip()
+        if not MAC_RX.match(v):
+            raise ValueError("invalid MAC address (expected aa:bb:cc:dd:ee:ff)")
+        return v
+
+    def name(field):
+        v = (a.get(field) or "").strip()
+        if not NAME_RX.match(v):
+            raise ValueError(f"invalid {field}")
+        return v
+
+    actions = {
+        # containment
+        "isolate_on": ["isolate", "on"],
+        "isolate_off": ["isolate", "off"],
+        "rebaseline": ["rebaseline"],
+        "train": ["train"],
+        "test": ["test"],
+        "test_alert": ["test-alert"],
+        "audit": ["audit"],
+        # threat intel
+        "intel_update": ["intel", "update"],
+        "intel_status": ["intel", "status"],
+        # spy / devices
+        "spy_scan": ["spy", "scan"],
+        "spy_devices": ["spy", "devices"],
+        # info
+        "platform": ["platform"],
+        "status": ["status"],
+    }
+    if action in actions:
+        return actions[action]
+    if action == "ban":
+        raw = a.get("hours")
+        try:
+            hours = 24.0 if raw in (None, "") else float(raw)
+        except (TypeError, ValueError):
+            raise ValueError("hours must be a number")
+        hrs = str(max(1, min(168, int(hours))))
+        return ["bans", "ban", ip(), "--hours", hrs]
+    if action == "unban":
+        return ["bans", "unban", ip()]
+    if action == "intel_check":
+        return ["intel", "check", ip()]
+    if action == "spy_block":
+        return ["spy", "block", ip()]
+    if action == "spy_unblock":
+        return ["spy", "unblock", ip()]
+    if action == "spy_trust":
+        return ["spy", "trust", mac()]
+    if action == "spy_allow":
+        return ["spy", "allow", name("program")]
+    if action == "spy_block_usb":
+        return ["spy", "block-usb", name("handle")]
+    if action == "quarantine_restore":
+        return ["quarantine", "restore", vid()]
+    if action == "quarantine_delete":
+        return ["quarantine", "delete", vid()]
+    if action == "quarantine_report":
+        return ["quarantine", "report", vid()]
+    if action == "trust":
+        return ["trust", path()]
+    if action == "scan":
+        extra = ["--quarantine"] if a.get("quarantine") else []
+        return ["scan", path(), *extra]
+    raise ValueError("unknown action")
+
+
+# ----------------------------------------------------------------------------------------
+# Audit trail: every control action and settings change is recorded (who/when/what/result)
+# ----------------------------------------------------------------------------------------
+AUDIT_FILE = "dashboard-audit.jsonl"
+SENSITIVE = ("token", "secret", "password", "key")
+
+
+def _redact(args):
+    if not isinstance(args, dict):
+        return args
+    return {k: ("***" if any(s in k.lower() for s in SENSITIVE) else v) for k, v in args.items()}
+
+
+def audit_write(paths, who, action, args, result):
+    rec = {"time": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "who": who, "action": action,
+           "args": _redact(args or {}), "ok": bool((result or {}).get("ok")),
+           "code": (result or {}).get("code"), "out": ((result or {}).get("out") or "")[:300]}
+    try:
+        p = os.path.join(paths["state_dir"], AUDIT_FILE)
+        os.makedirs(paths["state_dir"], exist_ok=True)
+        with open(p, "a", encoding="utf-8") as fh:
+            fh.write(json.dumps(rec, default=str) + "\n")
+        os.chmod(p, stat.S_IRUSR | stat.S_IWUSR)
+    except OSError:
+        pass
+
+
+def read_audit(paths, limit=200):
+    return tail_jsonl(os.path.join(paths["state_dir"], AUDIT_FILE), limit)
+
+
+# ----------------------------------------------------------------------------------------
+# Settings: a validated, allow-listed view of config.yaml the dashboard may read and write
+# ----------------------------------------------------------------------------------------
+ALERT_STR_KEYS = ("ntfy_url", "ntfy_token", "discord_webhook", "webhook_url",
+                  "telegram_bot_token", "telegram_chat_id")
+URL_RX = re.compile(r"^https?://", re.I)
+SEV = ("info", "low", "medium", "high", "critical")
+
+
+def read_settings(config_path):
+    import mahoraga
+    cfg = mahoraga.load_config(config_path)
+    return {
+        "config_path": config_path or mahoraga.platform_paths()["config"],
+        "mode": cfg.get("mode", "auto"),
+        "push_min_severity": cfg["alerts"].get("push_min_severity", "high"),
+        "dedupe_seconds": cfg["alerts"].get("dedupe_seconds", 600),
+        "channels": {k: cfg["alerts"].get(k, "") for k in ALERT_STR_KEYS},
+        "files_watch": cfg["files"].get("watch", []),
+        "ignore_exes": cfg["processes"].get("ignore_exes", []),
+        "trusted_networks": cfg["login"].get("trusted_networks", []),
+        # Shown read-only: Mahoraga's own files, which can never be quarantined/killed/edited away.
+        "protected_paths": sorted(mahoraga.OWN_PATHS),
+    }
+
+
+def _clean_list(val, what):
+    if not isinstance(val, list):
+        raise ValueError(f"{what} must be a list")
+    return [str(x).strip() for x in val if str(x).strip()]
+
+
+def write_settings(config_path, data):
+    """Validate the editable subset and write it back into config.yaml, leaving other keys intact."""
+    import ipaddress
+    import yaml
+    if not config_path:
+        raise ValueError("no config file path is set - cannot save settings")
+    if not isinstance(data, dict):
+        raise ValueError("bad settings payload")
+
+    mode = str(data.get("mode", "auto"))
+    if mode not in ("auto", "alert"):
+        raise ValueError("mode must be 'auto' (act automatically) or 'alert' (notify only)")
+
+    sev = str(data.get("push_min_severity", "high"))
+    if sev not in SEV:
+        raise ValueError("push_min_severity must be one of: " + ", ".join(SEV))
+
+    try:
+        dedupe = int(data.get("dedupe_seconds", 600))
+    except (TypeError, ValueError):
+        raise ValueError("dedupe_seconds must be a whole number of seconds")
+    if not 0 <= dedupe <= 86400:
+        raise ValueError("dedupe_seconds must be between 0 and 86400")
+
+    channels = {}
+    src = data.get("channels") or {}
+    for k in ALERT_STR_KEYS:
+        v = str(src.get(k, "") or "").strip()
+        if k in ("ntfy_url", "discord_webhook", "webhook_url") and v and not URL_RX.match(v):
+            raise ValueError(f"{k} must be empty or an http(s):// URL")
+        channels[k] = v
+
+    watch = _clean_list(data.get("files_watch", []), "watched folders")
+    ignore = _clean_list(data.get("ignore_exes", []), "trusted programs")
+    nets = _clean_list(data.get("trusted_networks", []), "trusted networks")
+    for n in nets:
+        try:
+            ipaddress.ip_network(n, strict=False)
+        except ValueError:
+            raise ValueError(f"not a valid IP/CIDR in trusted networks: {n}")
+
+    raw = {}
+    if os.path.exists(config_path):
+        with open(config_path, encoding="utf-8") as fh:
+            raw = yaml.safe_load(fh) or {}
+    if not isinstance(raw, dict):
+        raw = {}
+    raw["mode"] = mode
+    raw.setdefault("alerts", {})
+    raw["alerts"].update({"push_min_severity": sev, "dedupe_seconds": dedupe, **channels})
+    raw.setdefault("files", {})["watch"] = watch
+    raw.setdefault("processes", {})["ignore_exes"] = ignore
+    raw.setdefault("login", {})["trusted_networks"] = nets
+
+    tmp = config_path + ".dash.tmp"
+    with open(tmp, "w", encoding="utf-8") as fh:
+        fh.write("# Mahoraga configuration.\n")
+        fh.write("# NOTE: last saved from the control dashboard - inline comments are not preserved on save.\n\n")
+        yaml.safe_dump(raw, fh, sort_keys=False, default_flow_style=False, allow_unicode=True)
+    os.replace(tmp, config_path)
+
+
+# ----------------------------------------------------------------------------------------
+# Web assets: HTML with no inline script/style (served under a strict CSP), plus app.css / app.js
+# ----------------------------------------------------------------------------------------
+PAGE = r"""<!doctype html><html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Mahoraga Control</title>
+<link rel="stylesheet" href="app.css">
+</head><body>
+<header>
+  <span class="dot" id="dot"></span><h1>Mahoraga Control</h1>
+  <span class="pill" id="p-mode">mode …</span>
+  <span class="pill" id="p-plat">…</span>
+  <span class="pill" id="p-iso">…</span>
+  <span class="pill" id="p-upd">updated …</span>
+  <button id="gear" class="gear" title="Open settings">&#9881; Settings</button>
+</header>
+<div id="banner"></div>
+<main>
+  <section class="card wide tilewrap" id="statrow">
+    <div class="tiles" id="tiles"></div>
+  </section>
+
+  <section class="card" id="top">
+    <h2>Service</h2>
+    <div class="grid" id="svc"></div>
+  </section>
+
+  <section class="card wide" id="events">
+    <h2>Live events</h2>
+    <div class="feed" id="feed"></div>
+  </section>
+
+  <section class="card danger-zone">
+    <h2>Containment <span class="tag-danger">destructive</span></h2>
+    <div class="row">
+      <button class="danger" data-act="isolate_on"
+        data-confirm="Cut ALL network access except your trusted LAN and this dashboard. Continue?">Isolate now</button>
+      <button class="go" data-act="isolate_off">Un-isolate</button>
+    </div>
+    <div class="field">
+      <label for="ban-ip">IP address to block</label>
+      <div class="row">
+        <input class="g" id="ban-ip" placeholder="203.0.113.9" autocomplete="off" inputmode="numeric">
+        <label class="inline" for="ban-h">Duration (hours)</label>
+        <input id="ban-h" class="num" type="number" min="1" max="168" value="24">
+        <button class="danger" data-act="ban" data-args='{"ip":"ban-ip","hours":"ban-h"}'
+          data-confirm="Block this IP inbound AND outbound for the chosen number of hours?">Ban</button>
+        <button data-act="unban" data-args='{"ip":"ban-ip"}'>Unban</button>
+      </div>
+    </div>
+    <small class="note">Bans block the address inbound and outbound. LAN / trusted IPs are never banned.</small>
+  </section>
+
+  <section class="card">
+    <h2>Scan &amp; learn</h2>
+    <div class="field">
+      <label for="scan-path">Folder or file to scan</label>
+      <div class="row">
+        <input class="g" id="scan-path" placeholder="/home/you/Downloads" autocomplete="off">
+        <label class="ck" for="scan-q"><input type="checkbox" id="scan-q"> Clean infected files (move to vault)</label>
+        <button class="go" data-act="scan" data-args='{"path":"scan-path","quarantine":"scan-q"}'>Scan</button>
+      </div>
+    </div>
+    <div class="field">
+      <label for="trust-path">Program to mark as trusted</label>
+      <div class="row">
+        <input class="g" id="trust-path" placeholder="/usr/local/bin/myapp" autocomplete="off">
+        <button data-act="trust" data-args='{"path":"trust-path"}'>Trust program</button>
+      </div>
+    </div>
+    <div class="row">
+      <button data-act="rebaseline"
+        data-confirm="Accept the current system files and open ports as the new normal baseline?">Rebaseline</button>
+      <button data-act="train">Train AI</button>
+      <button data-act="audit">Audit</button>
+      <button data-act="spy_scan">Spy sweep</button>
+      <button class="go" data-act="test">Self test (EICAR)</button>
+      <button data-act="test_alert">Test alert</button>
+    </div>
+  </section>
+
+  <section class="card" id="vault">
+    <h2>Vault (quarantine)</h2>
+    <div class="field">
+      <label for="q-id">Sample id</label>
+      <div class="row">
+        <input class="g" id="q-id" placeholder="20261209-120000-abcdef" autocomplete="off">
+        <button class="go" data-act="quarantine_restore" data-args='{"id":"q-id"}'
+          data-confirm="Restore this file from the vault back to its original location?">Restore</button>
+        <button class="danger" data-act="quarantine_delete" data-args='{"id":"q-id"}'
+          data-confirm="Permanently destroy this quarantined sample? This cannot be undone.">Delete</button>
+        <button data-act="quarantine_report" data-args='{"id":"q-id"}'>Report</button>
+      </div>
+    </div>
+    <pre id="quar"></pre>
+  </section>
+
+  <section class="card">
+    <h2>Firewall bans</h2>
+    <pre id="bans"></pre>
+    <h2 class="sub">Isolation</h2>
+    <pre id="iso"></pre>
+  </section>
+
+  <section class="card">
+    <h2>Threat intel <small class="note">(downloaded feeds — separate from what the AI learns)</small></h2>
+    <div class="field">
+      <label for="intel-ip">IP address to check against blocklists</label>
+      <div class="row">
+        <button data-act="intel_update">Update feeds</button>
+        <input class="g" id="intel-ip" placeholder="8.8.8.8" autocomplete="off" inputmode="numeric">
+        <button data-act="intel_check" data-args='{"ip":"intel-ip"}'>Check IP</button>
+      </div>
+    </div>
+    <div id="intel"></div>
+  </section>
+
+  <section class="card danger-zone">
+    <h2>Spy devices &amp; hardware <span class="tag-danger">some destructive</span></h2>
+    <div class="row">
+      <button data-act="spy_scan">Sweep now</button>
+      <button data-act="spy_devices">Refresh list</button>
+    </div>
+    <div class="field">
+      <label for="spy-ip">Device IP address</label>
+      <div class="row">
+        <input class="g" id="spy-ip" placeholder="192.168.1.50" autocomplete="off" inputmode="numeric">
+        <button class="danger" data-act="spy_block" data-args='{"ip":"spy-ip"}'
+          data-confirm="Cut this device off from this computer?">Block device</button>
+        <button data-act="spy_unblock" data-args='{"ip":"spy-ip"}'>Unblock</button>
+      </div>
+    </div>
+    <div class="field">
+      <label for="spy-mac">Trust a device by MAC address</label>
+      <div class="row">
+        <input class="g" id="spy-mac" placeholder="aa:bb:cc:dd:ee:ff" autocomplete="off">
+        <button class="go" data-act="spy_trust" data-args='{"mac":"spy-mac"}'>Trust device</button>
+      </div>
+    </div>
+    <div class="field">
+      <label for="spy-prog">Allow a program to use the camera / microphone</label>
+      <div class="row">
+        <input class="g" id="spy-prog" placeholder="/usr/bin/zoom" autocomplete="off">
+        <button data-act="spy_allow" data-args='{"program":"spy-prog"}'>Allow cam/mic</button>
+      </div>
+    </div>
+    <div class="field">
+      <label for="spy-usb">USB device handle to switch off</label>
+      <div class="row">
+        <input class="g" id="spy-usb" placeholder="1-3" autocomplete="off">
+        <button class="danger" data-act="spy_block_usb" data-args='{"handle":"spy-usb"}'
+          data-confirm="Switch off this USB device?">Block USB</button>
+      </div>
+    </div>
+    <pre id="spy"></pre>
+  </section>
+
+  <section class="card">
+    <h2>What the AI decided</h2>
+    <pre id="dec"></pre>
+  </section>
+
+  <section class="card">
+    <h2>Protection it wrote</h2>
+    <pre id="learned"></pre>
+  </section>
+
+  <section class="card wide settings-card" id="settings">
+    <div class="set-top">
+      <h2 class="big">Settings &amp; full control</h2>
+      <button id="gear-back" class="gear">&larr; Back to dashboard</button>
+    </div>
+    <small class="note">Everything Mahoraga does is controlled from here. Changes are saved to the config file and take effect the next time Mahoraga is restarted.</small>
+    <div class="set-grid">
+      <div class="field">
+        <label for="set-mode">Mode</label>
+        <select id="set-mode">
+          <option value="auto">auto — act on high-confidence threats</option>
+          <option value="alert">alert — notify only (monitor)</option>
+        </select>
+      </div>
+      <div class="field">
+        <label for="set-sev">Push alerts at or above</label>
+        <select id="set-sev">
+          <option>info</option><option>low</option><option>medium</option><option>high</option><option>critical</option>
+        </select>
+      </div>
+      <div class="field">
+        <label for="set-dedupe">Alert de-duplicate window (seconds)</label>
+        <input id="set-dedupe" type="number" min="0" max="86400" value="600">
+      </div>
+    </div>
+    <h2 class="sub">Notification channels
+      <small class="note">— a webhook URL is a secret; it is masked. <label class="ck" style="display:inline-flex"><input type="checkbox" id="show-secrets"> Show</label></small>
+    </h2>
+    <div class="set-grid">
+      <div class="field"><label for="ch-ntfy_url">ntfy URL (phone)</label><input id="ch-ntfy_url" type="password" autocomplete="off" spellcheck="false" placeholder="https://ntfy.sh/your-topic"></div>
+      <div class="field"><label for="ch-ntfy_token">ntfy token</label><input id="ch-ntfy_token" type="password" autocomplete="off" spellcheck="false"></div>
+      <div class="field"><label for="ch-discord_webhook">Discord webhook URL</label><input id="ch-discord_webhook" type="password" autocomplete="off" spellcheck="false" placeholder="https://discord.com/api/webhooks/…"></div>
+      <div class="field"><label for="ch-webhook_url">Slack / generic webhook URL</label><input id="ch-webhook_url" type="password" autocomplete="off" spellcheck="false" placeholder="https://hooks.slack.com/services/…"></div>
+      <div class="field"><label for="ch-telegram_bot_token">Telegram bot token</label><input id="ch-telegram_bot_token" type="password" autocomplete="off" spellcheck="false"></div>
+      <div class="field"><label for="ch-telegram_chat_id">Telegram chat id</label><input id="ch-telegram_chat_id" autocomplete="off" spellcheck="false"></div>
+    </div>
+    <div class="row">
+      <button id="ch-test" data-act="test_alert">Send a test alert to all channels</button>
+      <small class="note">Sends a real test to every configured channel and reports which succeeded.</small>
+    </div>
+    <h2 class="sub">Allow-lists &amp; watched folders</h2>
+    <div class="set-grid">
+      <div class="field"><label for="set-watch">Watched folders (one per line)</label><textarea id="set-watch" rows="6" spellcheck="false"></textarea></div>
+      <div class="field"><label for="set-ignore">Trusted programs — never flagged (one per line)</label><textarea id="set-ignore" rows="6" spellcheck="false"></textarea></div>
+      <div class="field"><label for="set-nets">Trusted networks — never banned, IP/CIDR (one per line)</label><textarea id="set-nets" rows="6" spellcheck="false"></textarea><div class="valid-err" id="err-nets"></div></div>
+    </div>
+    <div class="field">
+      <label>Protected (Mahoraga's own files — always safe, cannot be removed)</label>
+      <pre id="set-protected" class="locked"></pre>
+    </div>
+    <div class="row">
+      <button class="go" id="set-save">Save settings</button>
+      <button id="set-reload">Reload from file</button>
+      <span id="restart-badge" class="restart-badge" hidden>&#9888; Saved — restart Mahoraga to apply</span>
+      <small class="note" id="set-msg"></small>
+    </div>
+    <div class="valid-err" id="set-err"></div>
+  </section>
+
+  <section class="card wide settings-card" id="audit">
+    <h2>Audit trail <small class="note">(every action taken from this dashboard — who, when, what, result)</small></h2>
+    <pre id="auditlog"></pre>
+  </section>
+
+  <section class="card wide">
+    <h2>Platform &amp; paths</h2>
+    <div id="platform"></div>
+  </section>
+</main>
+<div id="toast" role="status" aria-live="polite"></div>
+<script src="app.js"></script>
+</body></html>"""
+
+APP_CSS = r""":root{--bg:#0e1116;--panel:#171b22;--panel2:#1c222b;--line:#2a313c;--ink:#e6edf3;--mut:#8b98a9;
+--acc:#4c8dff;--ok:#3fb950;--warn:#e3b341;--bad:#f85149;--crit:#ff6b8a;--accsoft:#1b2a44}
+*{box-sizing:border-box}body{margin:0;font:14px/1.5 ui-sans-serif,system-ui,Segoe UI,Roboto,sans-serif;
+background:var(--bg);color:var(--ink)}
+header{display:flex;align-items:center;gap:12px;padding:12px 20px;border-bottom:1px solid var(--line);
+background:linear-gradient(180deg,#1b212b,#141922);position:sticky;top:0;z-index:5;flex-wrap:wrap}
+header h1{font-size:16px;margin:0;font-weight:650}
+.dot{width:10px;height:10px;border-radius:50%;background:var(--mut)}
+.dot.on{background:var(--ok);box-shadow:0 0 8px var(--ok)}.dot.off{background:var(--bad)}
+.pill{font-size:12px;color:var(--mut);border:1px solid var(--line);border-radius:999px;padding:2px 10px}
+.pill.stale{color:var(--warn);border-color:var(--warn)}
+.gear{margin-left:auto;font-size:13px;border-color:var(--acc);background:#132436;color:var(--ink);
+white-space:nowrap;font-weight:600}
+.gear:hover{border-color:var(--acc);background:#1a3042}
+#gear-back{margin-left:auto}
+.set-top{display:flex;align-items:center;gap:12px;margin-bottom:6px}
+.set-top .big{font-size:18px;text-transform:none;letter-spacing:0;color:var(--ink);margin:0}
+/* Two views in one page: dashboard (default) and the settings page (gear) */
+.settings-card{display:none}
+body.show-settings main>.card:not(.settings-card){display:none}
+body.show-settings .settings-card{display:block}
+.set-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:10px 16px}
+select,textarea{font:inherit;color:var(--ink);background:#0a0e13;border:1px solid var(--line);border-radius:8px;padding:7px 9px;width:100%}
+textarea{font:12px/1.5 ui-monospace,Menlo,Consolas,monospace;resize:vertical}
+pre.locked{opacity:.75;max-height:160px}
+main{padding:18px;display:grid;gap:16px;grid-template-columns:repeat(auto-fit,minmax(320px,1fr));max-width:1500px;margin:0 auto}
+.card{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:14px 16px;
+box-shadow:0 1px 2px rgba(0,0,0,.35)}
+.card h2{font-size:13px;letter-spacing:.04em;text-transform:uppercase;color:var(--mut);margin:0 0 10px;font-weight:650}
+.card h2.sub{margin-top:12px}
+section[id]{scroll-margin-top:72px}
+.card.danger-zone{border-color:#3a2230}
+.tag-danger{font-size:10px;letter-spacing:.06em;color:var(--crit);border:1px solid #5a2230;border-radius:999px;
+padding:1px 7px;margin-left:6px;vertical-align:middle;text-transform:uppercase}
+.grid{display:grid;grid-template-columns:1fr 1fr;gap:8px 14px}
+.kv{display:flex;justify-content:space-between;gap:8px;border-bottom:1px dotted var(--line);padding:3px 0}
+.kv b{font-weight:600}.mut{color:var(--mut)}
+.wide{grid-column:1/-1}
+.field{margin:10px 0}
+.field>label{display:block;font-size:12px;color:var(--mut);margin-bottom:4px}
+label.inline{color:var(--mut);font-size:12px;white-space:nowrap}
+pre{margin:0;max-height:240px;overflow:auto;background:#0a0e13;border:1px solid var(--line);border-radius:8px;
+padding:10px;font:12px/1.5 ui-monospace,Menlo,Consolas,monospace;white-space:pre-wrap;word-break:break-word}
+details{margin-top:8px}details summary{cursor:pointer;color:var(--mut);font-size:12px}
+.feed{max-height:340px;overflow:auto;display:flex;flex-direction:column;gap:6px}
+.ev{border-left:3px solid var(--line);padding:6px 10px;background:#0a0e13;border-radius:0 8px 8px 0}
+.ev .t{font-size:11px;color:var(--mut)}.ev .ti{font-weight:600}.ev .d{color:var(--mut);font-size:12px}
+.ev.info{border-color:#365} .ev.low{border-color:#365} .ev.medium{border-color:var(--warn)}
+.ev.high{border-color:var(--bad)} .ev.critical{border-color:var(--crit)}
+.dblock{border-left:3px solid var(--line);background:#0a0e13;border-radius:0 8px 8px 0;padding:8px 12px;margin-bottom:8px}
+.dblock .dh{font-weight:600;margin-bottom:3px}
+.dblock .dl{color:var(--mut);font-size:12px}
+.dblock .dl b{color:var(--ink);font-weight:500}
+.plain{white-space:pre-wrap;word-break:break-word;line-height:1.5}
+button{font:inherit;color:var(--ink);background:#17222f;border:1px solid var(--line);border-radius:8px;
+padding:7px 12px;cursor:pointer}button:hover{border-color:var(--acc)}
+button.danger{border-color:#7a2a3a;background:#2a1118;color:#ffc4cf}button.danger:hover{border-color:var(--crit);background:#36141d}
+button.go{border-color:#1f4a2e;background:#10201a}button.go:hover{border-color:var(--ok)}
+input{font:inherit;color:var(--ink);background:#0a0e13;border:1px solid var(--line);border-radius:8px;padding:7px 9px;width:100%}
+input.num{width:90px}
+.row{display:flex;gap:8px;align-items:center;margin:6px 0;flex-wrap:wrap}
+.row>*{flex:0 0 auto}.row .g{flex:1 1 140px;min-width:0}
+label.ck{display:flex;align-items:center;gap:6px;color:var(--ink)}label.ck input{width:auto}
+#banner{background:#2a1a10;border-bottom:1px solid var(--warn);color:var(--warn);padding:8px 20px;display:none;font-size:13px}
+#banner.show{display:block}
+#toast{position:fixed;right:16px;bottom:16px;max-width:460px;background:#0a0e13;border:1px solid var(--line);
+border-radius:10px;padding:10px 14px;display:none;white-space:pre-wrap;font:12px/1.4 ui-monospace,monospace;z-index:9}
+#toast.show{display:block}#toast.bad{border-color:var(--crit)}#toast.ok{border-color:var(--ok)}
+small.note{color:var(--mut);text-transform:none;letter-spacing:0;font-weight:400}
+/* Grafana-style stat tiles */
+.tilewrap{padding:10px 12px}
+.tiles{display:grid;grid-template-columns:repeat(auto-fit,minmax(148px,1fr));gap:10px}
+.tile{background:var(--panel2);border:1px solid var(--line);border-left:3px solid var(--mut);
+border-radius:10px;padding:10px 12px}
+.tile .num{font-size:26px;font-weight:700;line-height:1.1}
+.tile .lbl{font-size:11px;color:var(--mut);text-transform:uppercase;letter-spacing:.05em;margin-top:2px}
+.tile .sub{font-size:11px;color:var(--mut);margin-top:3px}
+.tile.ok{border-left-color:var(--ok)} .tile.ok .num{color:var(--ok)}
+.tile.warn{border-left-color:var(--warn)} .tile.warn .num{color:var(--warn)}
+.tile.bad{border-left-color:var(--bad)} .tile.bad .num{color:var(--bad)}
+.tile.crit{border-left-color:var(--crit)} .tile.crit .num{color:var(--crit)}
+.tile.acc{border-left-color:var(--acc)} .tile.acc .num{color:var(--acc)}
+/* severity shown as a word, not colour alone (accessibility) */
+.sevpill{font-size:10px;font-weight:700;letter-spacing:.04em;text-transform:uppercase;padding:1px 7px;
+border-radius:999px;border:1px solid var(--line);color:var(--mut)}
+.sevpill.critical{color:#fff;background:var(--crit);border-color:var(--crit)}
+.sevpill.high{color:#190a0a;background:var(--bad);border-color:var(--bad)}
+.sevpill.medium{color:#191206;background:var(--warn);border-color:var(--warn)}
+.ev .t{display:flex;gap:6px;align-items:center}
+.restart-badge{font-size:12px;color:#191206;background:var(--warn);border-radius:999px;padding:3px 10px;font-weight:600}
+.secret-row{display:flex;gap:8px;align-items:center}.secret-row input{flex:1 1 auto}
+.valid-err{color:var(--bad);font-size:12px;margin-top:4px;min-height:1px}
+.chtest{flex:0 0 auto;font-size:12px;padding:5px 9px}
+"""
+
+APP_JS = r"""'use strict';
+const $ = id => document.getElementById(id);
+const esc = s => (s==null?'':String(s)).replace(/[&<>]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;'}[c]));
+
+// --- Plain-language layer: turn the engine's technical text into words anyone can read ---
+const JARGON = [
+  [/DLL hijacking\/side-loading or library injection/gi, 'a program loaded code from an unusual place'],
+  [/library injection/gi, 'code loaded from an unusual place'],
+  [/local privilege escalation/gi, 'an attempt to gain admin rights'],
+  [/\bLPE\b/g, 'an attempt to gain admin rights'],
+  [/reverse shell/gi, 'a hidden remote-control connection'],
+  [/evidence score/gi, 'risk points'],
+  [/exfiltration/gi, 'data being stolen'],
+  [/beaconing/gi, 'secretly calling out to a server'],
+  [/\bprocess\b/gi, 'program'],
+];
+function shortPath(p){
+  const parts = p.split('/').filter(Boolean);
+  return parts.length<=2 ? p : '…/'+parts.slice(-2).join('/');
+}
+function humanize(text){
+  if(!text) return '';
+  let t = String(text);
+  t = t.replace(/\[([^\[\]]*?)\]/g,(m,inner)=> /['"]/.test(inner) ? inner.replace(/['"]/g,'') : m); // ['a','b'] -> a, b
+  t = t.replace(/\s*\(pid\s+\d+\)/gi,'').replace(/\s*\|\s*pid\s+\d+/gi,'');                       // drop process ids
+  t = t.replace(/(?:\/[^\s|)'",]+){2,}/g, m => shortPath(m));                                     // shorten long paths
+  for(const [re,sub] of JARGON) t = t.replace(re, sub);
+  t = t.replace(/\s*\|\s*/g,' — ').replace(/\s*\[(high|medium|low|critical|info)\]/gi,' ($1 risk)');
+  return t.replace(/[ \t]{2,}/g,' ').replace(/ +\n/g,'\n').trim();
+}
+const DVERB = {stopped:'Stopped a program', 'left running':'Allowed a program to keep running',
+  banned:'Blocked an address', unbanned:'Unblocked an address', responded:'Responded to an attack',
+  quarantined:'Moved a file to the vault', isolated:'Isolated this computer', studied:'Studied a sample'};
+const LABELS = {ml_library_installed:'AI library installed', ai_model_enabled:'AI model enabled',
+  admin:'Running as administrator', psutil:'Process monitoring', config:'Config file',
+  state_dir:'Data folder', log_dir:'Logs folder', run_dir:'Runtime folder', watch:'Watched folders',
+  platform:'Operating system', malware_hashes:'Known-bad fingerprints', bad_ips:'Known-bad addresses'};
+
+function toast(msg, ok){const t=$('toast');t.textContent=msg;t.className='show '+(ok?'ok':'bad');
+  clearTimeout(t._h);t._h=setTimeout(()=>t.className='',6000);}
+
+// The session cookie carries the token; nothing sensitive is kept in the URL or in JS.
+async function act(action, args, confirmMsg){
+  if(confirmMsg && !confirm(confirmMsg)) return;
+  try{
+    const r = await fetch('api/action',{method:'POST',credentials:'same-origin',
+      headers:{'Content-Type':'application/json'}, body:JSON.stringify({action,args})});
+    const j = await r.json();
+    toast((j.ok?'OK  ':'FAILED  ')+action+'\n'+(j.out||''), j.ok);
+    load();
+  }catch(e){toast('error: '+e,false);}
+}
+// Delegated click handler: buttons declare data-act / data-args / data-confirm (no inline JS).
+document.addEventListener('click', ev=>{
+  const b = ev.target.closest('[data-act]'); if(!b) return;
+  const spec = b.getAttribute('data-args');
+  const args = {};
+  if(spec){ const map=JSON.parse(spec);
+    for(const k in map){ const el=$(map[k]); if(el) args[k]= (el.type==='checkbox')?el.checked:el.value.trim(); } }
+  act(b.getAttribute('data-act'), args, b.getAttribute('data-confirm')||'');
+});
+
+// ---- Settings ----
+const CH = ['ntfy_url','ntfy_token','discord_webhook','webhook_url','telegram_bot_token','telegram_chat_id'];
+async function loadSettings(){
+  try{
+    const r = await fetch('api/settings',{credentials:'same-origin'});
+    if(!r.ok) return;
+    const s = await r.json();
+    $('set-mode').value = s.mode||'auto';
+    $('set-sev').value = s.push_min_severity||'high';
+    $('set-dedupe').value = s.dedupe_seconds??600;
+    for(const k of CH){ const el=$('ch-'+k); if(el) el.value=(s.channels&&s.channels[k])||''; }
+    $('set-watch').value = (s.files_watch||[]).join('\n');
+    $('set-ignore').value = (s.ignore_exes||[]).join('\n');
+    $('set-nets').value = (s.trusted_networks||[]).join('\n');
+    $('set-protected').textContent = (s.protected_paths||[]).join('\n')||'(none)';
+  }catch(e){}
+}
+const lines = id => $(id).value.split('\n').map(x=>x.trim()).filter(Boolean);
+async function saveSettings(){
+  const payload = {
+    mode: $('set-mode').value, push_min_severity: $('set-sev').value,
+    dedupe_seconds: parseInt($('set-dedupe').value,10),
+    channels: Object.fromEntries(CH.map(k=>[k, $('ch-'+k).value.trim()])),
+    files_watch: lines('set-watch'), ignore_exes: lines('set-ignore'), trusted_networks: lines('set-nets'),
+  };
+  // Client-side validation (the server validates too, but catch mistakes before the round-trip).
+  const errs=[];
+  for(const n of payload.trusted_networks){ if(!/^[0-9a-fA-F:.\/]+$/.test(n)) errs.push('Not an IP/CIDR: '+n); }
+  for(const k of ['ntfy_url','discord_webhook','webhook_url']){ const v=payload.channels[k];
+    if(v && !/^https?:\/\//i.test(v)) errs.push(k.replace(/_/g,' ')+' must start with http:// or https://'); }
+  if(!(payload.dedupe_seconds>=0 && payload.dedupe_seconds<=86400)) errs.push('De-duplicate window must be 0–86400 seconds');
+  $('set-err').textContent = errs.join('  •  ');
+  if(errs.length){ toast('Fix the highlighted settings first.',false); return; }
+  const msg=$('set-msg');
+  try{
+    const r = await fetch('api/settings',{method:'POST',credentials:'same-origin',
+      headers:{'Content-Type':'application/json'}, body:JSON.stringify(payload)});
+    const j = await r.json();
+    msg.textContent = j.out || (j.ok?'Saved.':'Failed.');
+    toast((j.ok?'OK  ':'FAILED  ')+'settings\n'+(j.out||''), j.ok);
+    if(j.ok){ $('restart-badge').hidden=false; loadSettings(); }
+  }catch(e){ msg.textContent='error: '+e; toast('error: '+e,false); }
+}
+
+function kv(k,val){return `<div class="kv"><span class="mut">${esc(k)}</span><b>${esc(val)}</b></div>`;}
+function pretty(k){return LABELS[k] || k.replace(/_/g,' ').replace(/\b\w/g,c=>c.toUpperCase());}
+function renderObj(elId, text, caption){
+  const el=$(elId); let obj=null;
+  try{obj=JSON.parse(text);}catch(e){}
+  if(obj && typeof obj==='object' && !Array.isArray(obj)){
+    let html = caption?`<small class="note">${esc(caption)}</small>`:'';
+    html+='<div class="grid">';
+    for(const [k,val] of Object.entries(obj)){
+      let disp;
+      if(Array.isArray(val)) disp = val.length ? val.map(v=>typeof v==='string'?shortPath(v):v).join(', ') : 'none';
+      else if(typeof val==='boolean') disp = val?'yes':'no';
+      else if(typeof val==='string' && val.startsWith('/')) disp = shortPath(val);
+      else disp = val;
+      html+=kv(pretty(k), disp);
+    }
+    html+='</div>';
+    html+=`<details><summary>show the exact technical detail</summary><pre>${esc(text)}</pre></details>`;
+    el.innerHTML=html;
+  } else { el.textContent = text || '(none)'; }
+}
+
+// --- Grafana-style stat tiles + connection banner ---
+function tile(cls,num,lbl,sub){return `<div class="tile ${cls}"><div class="num">${esc(num)}</div>`+
+  `<div class="lbl">${esc(lbl)}</div>${sub?`<div class="sub">${esc(sub)}</div>`:''}</div>`;}
+function renderTiles(s, st){
+  const al=st.alerts||{}, stats=st.stats||{};
+  const qcount=(String(s.quarantine||'').match(/\d{8}-\d{6}-/g)||[]).length;
+  const bans=/no active bans|^\s*$|\(none\)/i.test(String(s.bans||''))?0:(String(s.bans||'').match(/\d+\.\d+\.\d+\.\d+|[0-9a-f:]{3,}/gi)||[]).length;
+  const mode=st.mode||s.config_mode||'?';
+  const crit=al.critical||0, high=al.high||0;
+  let h='';
+  h+=tile(s.running?'ok':'crit', s.running?'Active':'DOWN','Protection', s.running?'guarding':'service not running');
+  h+=tile(mode==='auto'?'acc':'warn', mode==='auto'?'Auto':'Alert','Response mode', mode==='auto'?'acts automatically':'notify only');
+  h+=tile(crit>0?'crit':'ok', crit,'Critical alerts','since start');
+  h+=tile(high>0?'bad':'ok', high,'High alerts','since start');
+  h+=tile('acc', (stats.processes_seen??'—'),'Processes seen','');
+  h+=tile(qcount>0?'warn':'ok', qcount,'In the vault','quarantined');
+  h+=tile(bans>0?'warn':'ok', bans,'Firewall bans','active');
+  h+=tile(st.isolated_until?'crit':'ok', st.isolated_until?'YES':'No','Isolated', st.isolated_until||'network normal');
+  $('tiles').innerHTML=h;
+}
+function banner(msg){const b=$('banner'); if(msg){b.textContent=msg;b.classList.add('show');} else {b.textContent='';b.classList.remove('show');}}
+
+async function load(){
+  try{
+    const r = await fetch('api/state',{credentials:'same-origin'});
+    if(r.status===401){ banner('Session expired — reopen the link Mahoraga printed to sign in again.'); toast('session expired - reopen the URL the dashboard printed',false); $('dot').className='dot off'; return; }
+    if(!r.ok){ banner('Cannot reach the dashboard service.'); $('dot').className='dot off'; return; }
+    const s = await r.json();
+    const st = s.status||{};
+    $('dot').className='dot '+(s.running?'on':'off');
+    if(!s.running) banner('Mahoraga service is not running — start it to see live protection.');
+    else if(typeof s.status_age==='number' && s.status_age>30) banner('Live data is '+Math.round(s.status_age)+'s old — the service may be busy or stopped.');
+    else banner('');
+    renderTiles(s, st);
+    $('p-mode').textContent='mode: '+(st.mode||s.config_mode||'?');
+    $('p-plat').textContent=(st.platform||'')+' · fw '+(st.firewall||'?');
+    $('p-iso').textContent = st.isolated_until ? ('ISOLATED → '+st.isolated_until) : 'not isolated';
+    $('p-iso').style.color = st.isolated_until ? 'var(--crit)':'var(--mut)';
+    const upd=$('p-upd'); upd.classList.remove('stale');
+    if(!s.running){ upd.textContent = 'service not running'; upd.classList.add('stale'); }
+    else {
+      let t = 'refreshed '+(s.served_at||'');
+      if(typeof s.status_age==='number' && s.status_age>30){ t += ' · service snapshot '+Math.round(s.status_age)+'s old'; upd.classList.add('stale'); }
+      upd.textContent = t;
+    }
+    const comp = st.components||{};
+    let svc = kv('running', s.running?'yes':'NO');
+    svc += kv('version', st.version||'?');
+    svc += kv('mode', st.mode||s.config_mode||'?');
+    svc += kv('started', st.started||'—');
+    svc += kv('engines', (st.engines||[]).join(', ')||'heuristics only');
+    svc += kv('watched', (st.watched_paths||[]).length+' folders');
+    svc += kv('decoys', st.decoys??'—');
+    if(st.ai) svc += kv('AI model', st.ai.trained?'on (trained)':(st.ai.enabled?('on (learning '+st.ai.learning_progress+'%)'):'off'));
+    svc += kv('auto-response', (st.mode||s.config_mode)==='auto'?'ON (acts automatically)':'off (alert only)');
+    for(const [k,val] of Object.entries(comp)) svc += kv(k, val?'ok':'down');
+    const stats = st.stats||{}; for(const [k,val] of Object.entries(stats)) svc += kv(k, val);
+    const al = st.alerts||{}; for(const [k,val] of Object.entries(al)) svc += kv('alerts since start · '+k, val);
+    $('svc').innerHTML = svc;
+    $('feed').innerHTML = (s.events||[]).map(e=>`<div class="ev ${esc(e.severity)}">
+      <div class="t"><span class="sevpill ${esc(e.severity)}">${esc(e.severity)}</span>${esc(e.time)} · ${esc(e.category)}</div>
+      <div class="ti">${esc(humanize(e.title))}</div>${e.detail?`<div class="d">${esc(humanize(e.detail))}</div>`:''}</div>`).join('')
+      || '<span class="mut">No events yet — nothing suspicious has happened.</span>';
+    $('quar').textContent = s.quarantine||'(empty)';
+    $('bans').textContent = s.bans||'(none)';
+    $('iso').textContent = s.isolation||'';
+    $('dec').innerHTML = (s.decisions||[]).map(d=>{
+      const verb = DVERB[(d.decision||'').toLowerCase()] ||
+        (d.decision?d.decision.charAt(0).toUpperCase()+d.decision.slice(1):'Decision');
+      const tgt = humanize(d.target||'');
+      const when = d.time?`<div class="dl">${esc(d.time)}</div>`:'';
+      const why = (d.because&&d.because.length)?`<div class="dl">Why: <b>${esc(humanize(d.because.join('; ')))}</b></div>`:'';
+      const did = (d.actions&&d.actions.length)?`<div class="dl">What it did: <b>${esc(humanize(d.actions.join('; ')))}</b></div>`:'';
+      return `<div class="dblock">${when}<div class="dh">${esc(verb)}${tgt?': '+esc(tgt):''}</div>${why}${did}</div>`;
+    }).join('')||'<span class="mut">Nothing yet — Mahoraga hasn\'t had to step in.</span>';
+    $('learned').innerHTML = `<div class="plain">${esc(humanize(s.learned)||'Nothing learned yet.')}</div>`;
+    renderObj('intel', s.intel, 'Lists of known-bad addresses and files downloaded from public security feeds.');
+    $('spy').textContent = s.spy_devices||'No devices seen yet — press "Sweep now" to look.';
+    renderObj('platform', s.platform, 'What Mahoraga detected about this computer and where it keeps its files.');
+    loadAudit();
+  }catch(e){ $('dot').className='dot off'; }
+}
+
+async function loadAudit(){
+  try{
+    const r = await fetch('api/audit',{credentials:'same-origin'});
+    if(!r.ok) return;
+    const rows = await r.json();
+    $('auditlog').textContent = (rows||[]).map(a=>{
+      const args = a.args && Object.keys(a.args).length ? ' '+JSON.stringify(a.args) : '';
+      const res = a.ok?'ok':('FAILED('+(a.code)+')');
+      const out = a.out?('  '+a.out.replace(/\n/g,' ').slice(0,120)):'';
+      return `${a.time||''}  [${a.who||'?'}]  ${a.action||''}${args}  → ${res}${out}`;
+    }).join('\n') || '(no actions recorded yet)';
+  }catch(e){}
+}
+
+// --- Settings page: the gear opens it (URL #settings so Back works), Back returns to the dashboard ---
+function showSettings(on){
+  document.body.classList.toggle('show-settings', on);
+  if(on){ loadSettings(); if(location.hash!=='#settings') history.pushState('', '', '#settings'); }
+  else if(location.hash==='#settings'){ history.pushState('', '', location.pathname); }
+  window.scrollTo(0,0);
+}
+$('gear').addEventListener('click', ()=>showSettings(true));
+const _gb = $('gear-back'); if(_gb) _gb.addEventListener('click', ()=>showSettings(false));
+window.addEventListener('hashchange', ()=>showSettings(location.hash==='#settings'));
+
+// Show/hide the masked secret fields (webhook URLs and tokens are secrets).
+const SECRET_IDS=['ch-ntfy_url','ch-ntfy_token','ch-discord_webhook','ch-webhook_url','ch-telegram_bot_token'];
+$('show-secrets').addEventListener('change', e=>{
+  for(const id of SECRET_IDS){ const el=$(id); if(el) el.type = e.target.checked?'text':'password'; }
+});
+
+$('set-save').addEventListener('click', saveSettings);
+$('set-reload').addEventListener('click', ()=>{ loadSettings(); $('restart-badge').hidden=true; $('set-msg').textContent=''; });
+loadSettings();
+if(location.hash==='#settings') showSettings(true);
+load(); setInterval(load, 3000);
+"""
+
+
+# ----------------------------------------------------------------------------------------
+# Web server
+# ----------------------------------------------------------------------------------------
+COOKIE = "mh_token"
+
+
+class Handler(BaseHTTPRequestHandler):
+    server_version = "Mahoraga"
+    sys_version = ""   # don't disclose the Python version in the Server header
+    token = ""
+    mahoraga = None
+
+    def log_message(self, *a):  # quiet
+        pass
+
+    def version_string(self):
+        return "Mahoraga"
+
+    def _host_ok(self):
+        host = (self.headers.get("Host") or "").split(":")[0]
+        return host in ("127.0.0.1", "localhost", "::1", "")
+
+    def _sec_headers(self):
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("X-Frame-Options", "DENY")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header("Content-Security-Policy",
+                         "default-src 'none'; script-src 'self'; style-src 'self'; "
+                         "connect-src 'self'; img-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'")
+
+    def _send(self, code, body, ctype="application/json", cookie=None):
+        data = body.encode() if isinstance(body, str) else body
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(data)))
+        if cookie:
+            self.send_header("Set-Cookie", cookie)
+        self._sec_headers()
+        self.end_headers()
+        if self.command != "HEAD":
+            self.wfile.write(data)
+
+    def _redirect(self, location, cookie=None):
+        self.send_response(302)
+        self.send_header("Location", location)
+        self.send_header("Content-Length", "0")
+        if cookie:
+            self.send_header("Set-Cookie", cookie)
+        self._sec_headers()
+        self.end_headers()
+
+    def _token_ok(self, token):
+        return bool(self.token) and secrets.compare_digest(str(token or ""), self.token)
+
+    def _cookie_token(self):
+        raw = self.headers.get("Cookie") or ""
+        for part in raw.split(";"):
+            k, _, val = part.strip().partition("=")
+            if k == COOKIE:
+                return val
+        return ""
+
+    def _authed(self):
+        """Request is authorised if it carries the session cookie (or a bearer token)."""
+        if self._token_ok(self._cookie_token()):
+            return True
+        auth = self.headers.get("Authorization") or ""
+        return auth.startswith("Bearer ") and self._token_ok(auth[7:])
+
+    def _same_origin(self):
+        """SameSite=Strict already blocks cross-site cookies; this rejects cross-site POSTs outright."""
+        site = self.headers.get("Sec-Fetch-Site")
+        return site in (None, "same-origin", "none")
+
+    def do_GET(self):
+        if not self._host_ok():
+            return self._send(403, "forbidden", "text/plain")
+        from urllib.parse import urlparse, parse_qs
+        u = urlparse(self.path)
+        if u.path in ("/", "/index.html"):
+            token = (parse_qs(u.query).get("t") or [""])[0]
+            if token and self._token_ok(token):
+                # Swap the URL token for an HttpOnly cookie and drop it from the address bar.
+                cookie = f"{COOKIE}={token}; HttpOnly; SameSite=Strict; Path=/; Max-Age=86400"
+                return self._redirect("/", cookie=cookie)
+            return self._send(200, PAGE, "text/html; charset=utf-8")
+        if u.path == "/app.css":
+            return self._send(200, APP_CSS, "text/css; charset=utf-8")
+        if u.path == "/app.js":
+            return self._send(200, APP_JS, "application/javascript; charset=utf-8")
+        if u.path == "/api/state":
+            if not self._authed():
+                return self._send(401, json.dumps({"error": "not authorised"}))
+            return self._send(200, json.dumps(self.mahoraga.state()))
+        if u.path == "/api/settings":
+            if not self._authed():
+                return self._send(401, json.dumps({"error": "not authorised"}))
+            try:
+                return self._send(200, json.dumps(read_settings(self.mahoraga.config)))
+            except Exception as exc:  # noqa: BLE001
+                return self._send(500, json.dumps({"error": f"could not read settings: {exc}"}))
+        if u.path == "/api/audit":
+            if not self._authed():
+                return self._send(401, json.dumps({"error": "not authorised"}))
+            return self._send(200, json.dumps(read_audit(self.mahoraga.paths)))
+        if u.path == "/api/export":
+            if not self._authed():
+                return self._send(401, json.dumps({"error": "not authorised"}))
+            try:
+                import mahoraga
+                cfg = mahoraga.load_config(self.mahoraga.config)
+                return self._send(200, json.dumps(mahoraga.build_export(cfg)))
+            except Exception as exc:  # noqa: BLE001
+                return self._send(500, json.dumps({"error": f"could not build export: {exc}"}))
+        self._send(404, "not found", "text/plain")
+
+    def do_HEAD(self):
+        self.do_GET()
+
+    def _who(self):
+        return "localhost:" + ((self.client_address or ["?"])[0] or "?")
+
+    def do_POST(self):
+        if not self._host_ok():
+            return self._send(403, "forbidden", "text/plain")
+        if self.path not in ("/api/action", "/api/settings"):
+            return self._send(404, "not found", "text/plain")
+        if not self._authed() or not self._same_origin():
+            return self._send(401, json.dumps({"ok": False, "out": "not authorised"}))
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+            body = json.loads(self.rfile.read(length) or b"{}")
+        except (ValueError, OSError):
+            return self._send(400, json.dumps({"ok": False, "out": "bad request"}))
+
+        if self.path == "/api/settings":
+            try:
+                write_settings(self.mahoraga.config, body)
+            except ValueError as exc:
+                return self._send(400, json.dumps({"ok": False, "out": str(exc)}))
+            except Exception as exc:  # noqa: BLE001
+                return self._send(500, json.dumps({"ok": False, "out": f"could not save: {exc}"}))
+            result = {"ok": True, "code": 0, "out": "Saved. Restart Mahoraga for the changes to take effect."}
+            audit_write(self.mahoraga.paths, self._who(), "settings_save",
+                        {"mode": body.get("mode"), "push_min_severity": body.get("push_min_severity")}, result)
+            return self._send(200, json.dumps(result))
+
+        try:
+            argv = build_action(body.get("action"), body.get("args"))
+        except ValueError as exc:
+            self._send(400, json.dumps({"ok": False, "out": str(exc)}))
+            audit_write(self.mahoraga.paths, self._who(), str(body.get("action")),
+                        body.get("args"), {"ok": False, "code": None, "out": str(exc)})
+            return
+        result = self.mahoraga.run(argv)
+        audit_write(self.mahoraga.paths, self._who(), str(body.get("action")), body.get("args"), result)
+        self._send(200, json.dumps(result))
+
+
+def main():
+    ap = argparse.ArgumentParser(description="Mahoraga local control dashboard")
+    ap.add_argument("--config", default=None, help="path to Mahoraga config.yaml (defaults to this OS's path)")
+    ap.add_argument("--host", default="127.0.0.1", help="bind address (keep this local)")
+    ap.add_argument("--port", type=int, default=8787)
+    ap.add_argument("--token", default=None, help="use a fixed token instead of a random one")
+    args = ap.parse_args()
+
+    paths = load_paths(args.config)
+    mahoraga_cli = Mahoraga(args.config, paths)
+
+    token = args.token or secrets.token_urlsafe(18)
+    try:
+        os.makedirs(paths["state_dir"], exist_ok=True)
+        tok_file = Path(paths["state_dir"]) / "dashboard-token"
+        tok_file.write_text(token)
+        os.chmod(tok_file, stat.S_IRUSR | stat.S_IWUSR)  # owner only
+    except OSError:
+        pass
+
+    Handler.token = token
+    Handler.mahoraga = mahoraga_cli
+    httpd = ThreadingHTTPServer((args.host, args.port), Handler)
+    url = f"http://{args.host}:{args.port}/?t={token}"
+    print("Mahoraga control dashboard", flush=True)
+    print(f"  config : {paths['config']}", flush=True)
+    print(f"  open   : {url}", flush=True)
+    print("  (localhost only; opening this once sets a session cookie, then the token leaves the URL. "
+          f"Token saved owner-readable at {paths['state_dir']}/dashboard-token)", flush=True)
+    if os.name != "nt" and hasattr(os, "geteuid") and os.geteuid() != 0:
+        print("  note   : not running as root - control actions (ban, isolate, restore) may be refused.", flush=True)
+    try:
+        httpd.serve_forever()
+    except KeyboardInterrupt:
+        print("\nstopped")
+
+
+if __name__ == "__main__":
+    main()

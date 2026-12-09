@@ -1,0 +1,23 @@
+# Lab config: full auto-response, fast intervals, offline (no threat-intel downloads).
+mode: auto
+alerts: {dedupe_seconds: 5}
+files:
+  watch: [/tmp, /var/tmp, /dev/shm, /root, /home/*/Downloads, /home/*/Desktop, /var/www]
+processes: {interval_seconds: 2}
+ai: {enabled: false}              # needs 24 h of learning; rule-based layers are tested here
+canary: {interval_seconds: 2}
+network: {interval_seconds: 3}
+login:
+  max_retries: 5
+  trusted_networks: [127.0.0.0/8, "::1/128"]   # lab network is NOT trusted, so attackers get banned
+web:
+  logs: [/var/log/nginx/access.log]
+integrity: {interval_seconds: 5}
+response: {isolate_on: [ransomware], isolate_minutes: 10}
+intel: {enabled: false}
+netwatch: {enabled: false}
+spy: {enabled: false}
+devices: {enabled: false}
+posture: {enabled: false}
+supply_chain: {enabled: false}
+scheduled_scan: {enabled: false}

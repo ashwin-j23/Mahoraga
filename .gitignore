@@ -1,0 +1,28 @@
+# --- Rust ---
+/target/
+**/target/
+Cargo.lock
+# (Cargo.lock will be committed once we ship binaries; ignored while this is a lib-only workspace.)
+
+# --- Python ---
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+*.log
+
+# --- MAHORAGA demo / local state (NEVER commit — may contain secrets like webhook URLs) ---
+mahoraga-lab/dash-demo/
+*-export.json
+metrics.jsonl
+
+# --- Build artifacts ---
+*.zip
+
+# --- Editor / tooling ---
+.idea/
+.vscode/
+.kilo/
+.refact/
+.DS_Store

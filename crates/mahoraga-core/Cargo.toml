@@ -1,0 +1,16 @@
+[package]
+name = "mahoraga-core"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+description = "MAHORAGA shared, offline, deterministic detection & policy engine"
+repository = "https://example.invalid/mahoraga"
+
+# No external dependencies: the core engine must build and run fully offline (ADR-003),
+# and stay auditable. External scanners (YARA/ClamAV/Suricata) are integrated in later,
+# separate crates behind feature flags — never pulled into the deterministic core.
+[dependencies]
+
+[lib]
+name = "mahoraga_core"
+path = "src/lib.rs"

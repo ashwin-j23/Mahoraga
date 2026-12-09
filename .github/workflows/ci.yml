@@ -1,0 +1,45 @@
+name: ci
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  rust-core:
+    name: mahoraga-core (build, test)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - name: Build
+        run: cargo build --all --locked || cargo build --all
+      - name: Test (gating — security & regression tests must pass, ADR-010)
+        run: cargo test --all
+      - name: Formatting (advisory until the tree is rustfmt-clean)
+        run: cargo fmt --all -- --check
+        continue-on-error: true
+      - name: Clippy (advisory for now; becomes gating per ADR-010)
+        run: cargo clippy --all-targets
+        continue-on-error: true
+
+  python-prototype:
+    name: python prototype (compile + tests)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.x'
+      - name: Byte-compile
+        working-directory: mahoraga
+        run: python -m py_compile mahoraga.py dashboard.py tests.py selftest.py
+      - name: Install prototype dependencies
+        working-directory: mahoraga
+        run: |
+          python -m pip install --upgrade pip
+          if [ -f requirements.txt ]; then pip install -r requirements.txt; fi
+      - name: Prototype test suite
+        working-directory: mahoraga
+        run: python tests.py
