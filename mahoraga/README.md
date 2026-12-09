@@ -270,7 +270,9 @@ A top nav jumps to Overview · Events · Vault · Settings · Audit.
 
 Run it as the same user the service runs as (root/admin on a desktop), or privileged
 actions like ban and isolate will be refused. The token is saved owner-readable at
-`<state>/dashboard-token`.
+`<state>/dashboard-token` and **reused across restarts**, so the printed URL stays valid
+and bookmarkable and restarting the dashboard doesn't log you out. Pass `--new-token` to
+rotate it (which invalidates any open session), or `--token <value>` to set a fixed one.
 
 ### Reaching it from elsewhere (like Grafana/Prometheus)
 

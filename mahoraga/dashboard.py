@@ -1128,16 +1128,29 @@ def main():
                          "URL marks the session cookie Secure.")
     ap.add_argument("--allow-host", action="append", default=[], metavar="HOST",
                     help="extra Host header to accept (repeatable); rarely needed if --public-url is set.")
-    ap.add_argument("--token", default=None, help="use a fixed token instead of a random one")
+    ap.add_argument("--token", default=None, help="use a fixed token instead of the saved/random one")
+    ap.add_argument("--new-token", action="store_true",
+                    help="rotate: generate a fresh token even if one is already saved (invalidates open sessions)")
     args = ap.parse_args()
 
     paths = load_paths(args.config)
     mahoraga_cli = Mahoraga(args.config, paths)
 
-    token = args.token or secrets.token_urlsafe(18)
+    # Token stability: reuse the saved token so restarting the dashboard does NOT expire the
+    # session you already have open and the printed URL stays bookmarkable. --token forces a
+    # specific value; --new-token rotates to a fresh one. It is saved owner-readable either way.
+    tok_file = Path(paths["state_dir"]) / "dashboard-token"
+    if args.token:
+        token = args.token
+    elif args.new_token:
+        token = secrets.token_urlsafe(18)
+    else:
+        try:
+            token = (tok_file.read_text().strip() or secrets.token_urlsafe(18))
+        except OSError:
+            token = secrets.token_urlsafe(18)
     try:
         os.makedirs(paths["state_dir"], exist_ok=True)
-        tok_file = Path(paths["state_dir"]) / "dashboard-token"
         tok_file.write_text(token)
         os.chmod(tok_file, stat.S_IRUSR | stat.S_IWUSR)  # owner only
     except OSError:
